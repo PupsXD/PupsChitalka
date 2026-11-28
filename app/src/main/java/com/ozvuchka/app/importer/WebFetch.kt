@@ -6,14 +6,18 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.delay
 import org.jsoup.HttpStatusException
 import org.jsoup.Jsoup
-import org.jsoup.UnsupportedMimeTypeException
 
-/**
- * The network part shared by the chapter and the whole-book import: one browser-like identity,
- * one cookie jar per import session, retries for temporary failures and a typed outcome for
- * every answer. Both imports run one after another, so a cookie set while reading a chapter
- * page carries to the book page of the same session, as a browser would.
- */
+/** Cookies belong to one import. A redirect never forwards them to a different host. */
+internal class CookieJar {
+    private val byHost = ConcurrentHashMap<String, ConcurrentHashMap<String, String>>()
+
+    fun forUrl(url: String): Map<String, String> = byHost[java.net.URI(url).host].orEmpty()
+
+    fun remember(url: String, values: Map<String, String>) {
+        if (values.isNotEmpty()) byHost.getOrPut(java.net.URI(url).host) { ConcurrentHashMap() }.putAll(values)
+    }
+}
+
 internal object WebFetch {
     /** A realistic phone browser: many reader sites grade guests down to a challenge page. */
     const val USER_AGENT =
@@ -27,11 +31,8 @@ internal object WebFetch {
     const val MAX_BODY_BYTES = 8_000_000
     private const val ATTEMPTS = 3
 
-    /** Cookies of one import session: age gates and consent answers carry across its retries. */
-    private val sessionCookies = ConcurrentHashMap<String, ConcurrentHashMap<String, String>>()
-
-    /** Forgets the cookies; every import session starts and ends without borrowed ones. */
-    fun clearSession() = sessionCookies.clear()
+    /** Kept for existing callers. Each import now owns its jar. */
+    fun clearSession() = Unit
 
     /** The end of the fetch loop: the response, or why none arrived. */
     sealed interface FetchResult {
@@ -91,9 +92,8 @@ internal object WebFetch {
         url: String,
         allowUrl: (String) -> Boolean,
         maxBodyBytes: Int = MAX_BODY_BYTES,
+        cookies: CookieJar = CookieJar(),
     ): FetchResult {
-        val host = runCatching { java.net.URI(url).host }.getOrNull().orEmpty()
-        val site = siteOf(host) ?: host
         var attempt = 0
         var lastError = ImportError.of(ImportReason.NETWORK)
         while (attempt < ATTEMPTS) {
@@ -106,7 +106,7 @@ internal object WebFetch {
                         .header("Accept", ACCEPT)
                         .header("Accept-Language", ACCEPT_LANGUAGE)
                         .referrer(originOf(target))
-                        .cookies(sessionCookies[site] ?: emptyMap())
+                        .cookies(cookies.forUrl(target))
                         .timeout(timeout)
                         .maxBodySize(maxBodyBytes)
                         .followRedirects(false)
@@ -114,9 +114,7 @@ internal object WebFetch {
                         // Error answers arrive as responses, so a challenge page can be read.
                         .ignoreHttpErrors(true)
                         .execute()
-                    response.cookies().forEach { (name, value) ->
-                        sessionCookies.getOrPut(site) { ConcurrentHashMap() }[name] = value
-                    }
+                    cookies.remember(target, response.cookies())
                     RedirectHop(response.statusCode(), response.header("Location"), response)
                 })
                 val response = when (redirected) {
@@ -143,12 +141,6 @@ internal object WebFetch {
                 } else {
                     return FetchResult.Ok(response)
                 }
-            } catch (error: HttpStatusException) {
-                lastError = importErrorOf(error)
-                // 401, 403, 404 and friends answer the same on every try; only 5xx deserve one.
-                if (error.statusCode < 500) return FetchResult.Failed(lastError)
-            } catch (error: UnsupportedMimeTypeException) {
-                return FetchResult.Failed(importErrorOf(error))
             } catch (error: SocketTimeoutException) {
                 lastError = importErrorOf(error)
             } catch (error: IOException) {

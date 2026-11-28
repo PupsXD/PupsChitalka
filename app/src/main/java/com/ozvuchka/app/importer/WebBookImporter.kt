@@ -43,6 +43,10 @@ object WebBookImporter {
         return siteOf(host) in BOOK_SITES
     }
 
+    /** Preserve callers that supply the image sink as a trailing lambda. */
+    suspend fun importBook(url: String, onStage: (WebImportStage) -> Unit = {}, images: ImageSink): WebBookResult =
+        importBook(url, onStage, images, cacheDir = null)
+
     /**
      * Downloads and parses the book [url] points at: a chapter page or the book's own page.
      * [images] stores the pictures the file carries; the returned book has no id of its own to
@@ -52,14 +56,15 @@ object WebBookImporter {
         url: String,
         onStage: (WebImportStage) -> Unit = {},
         images: ImageSink = ImageSink.NONE,
+        cacheDir: File? = null,
     ): WebBookResult = withContext(Dispatchers.IO) {
         onStage(WebImportStage.CONNECTING)
         classifyUrl(url)?.let { return@withContext WebBookResult.Failure(it) }
         val requestedUrl = canonicalWebUrl(url)!!
-        WebFetch.clearSession()
+        val cookies = CookieJar()
 
         onStage(WebImportStage.DOWNLOADING)
-        val first = when (val page = loadPage(requestedUrl)) {
+        val first = when (val page = loadPage(requestedUrl, cookies)) {
             is PageResult.Ok -> page
             is PageResult.Failed -> return@withContext WebBookResult.Failure(page.error)
         }
@@ -76,7 +81,7 @@ object WebBookImporter {
                 first
             } else {
                 onStage(WebImportStage.DOWNLOADING)
-                when (val page = loadPage(bookPageUrl)) {
+                when (val page = loadPage(bookPageUrl, cookies)) {
                     is PageResult.Ok -> page
                     is PageResult.Failed -> return@withContext WebBookResult.Failure(page.error)
                 }
@@ -101,6 +106,7 @@ object WebBookImporter {
             fileUrl,
             allowUrl = { allowsWebRedirect(bookPage.url, it) },
             maxBodyBytes = MAX_BOOK_BYTES,
+            cookies = cookies,
         )) {
             is WebFetch.FetchResult.Ok -> fetched.response
             is WebFetch.FetchResult.Failed -> return@withContext WebBookResult.Failure(fetched.error)
@@ -133,7 +139,7 @@ object WebBookImporter {
         onStage(WebImportStage.PARSING)
         val page = bookPageMetadata(bookPage.document)
         val fallbackTitle = page.title.ifBlank { "Книга с сайта" }
-        val temporary = File.createTempFile("web-book-", if (isZip(bytes)) ".fb2.zip" else ".fb2")
+        val temporary = File.createTempFile("web-book-", if (isZip(bytes)) ".fb2.zip" else ".fb2", cacheDir)
         try {
             temporary.writeBytes(bytes)
             val parsed = try {
@@ -158,8 +164,8 @@ object WebBookImporter {
     }
 
     /** Fetches [url] as an HTML page; a book file or a challenge answer becomes a typed failure. */
-    private suspend fun loadPage(url: String): PageResult {
-        val response = when (val fetched = WebFetch.fetch(url, allowUrl = { allowsWebRedirect(url, it) })) {
+    private suspend fun loadPage(url: String, cookies: CookieJar): PageResult {
+        val response = when (val fetched = WebFetch.fetch(url, allowUrl = { allowsWebRedirect(url, it) }, cookies = cookies)) {
             is WebFetch.FetchResult.Ok -> fetched.response
             is WebFetch.FetchResult.Failed -> return PageResult.Failed(fetched.error)
         }
