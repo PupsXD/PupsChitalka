@@ -46,11 +46,9 @@ object WebChapterImporter {
         onStage(WebImportStage.CONNECTING)
         classifyUrl(url)?.let { return@withContext ImportResult.Failure(it) }
         val requestedUrl = canonicalWebUrl(url)!!
-        // Cookies live for one import session only: each call starts clean, so a stale or
-        // poisoned cookie from an earlier attempt cannot answer for this one.
-        clearWebSession()
+        val cookies = CookieJar()
         onStage(WebImportStage.DOWNLOADING)
-        val response = when (val fetched = WebFetch.fetch(requestedUrl, allowUrl = { allowsWebRedirect(requestedUrl, it) })) {
+        val response = when (val fetched = WebFetch.fetch(requestedUrl, allowUrl = { allowsWebRedirect(requestedUrl, it) }, cookies = cookies)) {
             is WebFetch.FetchResult.Ok -> fetched.response
             is WebFetch.FetchResult.Failed -> return@withContext ImportResult.Failure(fetched.error)
         }
@@ -64,40 +62,47 @@ object WebChapterImporter {
 
         val bytes = response.bodyAsBytes()
         val charset = resolveCharset(response.charset(), bytes)
-        val document = Jsoup.parse(String(bytes, charset), sourceUrl)
-        if (isAntibotPage(document)) {
-            return@withContext ImportResult.Failure(ImportError.of(ImportReason.ANTIBOT))
-        }
-
-        structuralEmptyNext(document, sourceUrl)?.let { next ->
-            return@withContext ImportResult.StructuralEmpty(sourceUrl, next)
-        }
-
         onStage(WebImportStage.EXTRACTING)
-        val host = runCatching { java.net.URI(sourceUrl).host }.getOrNull().orEmpty()
+        extractFromHtml(String(bytes, charset), sourceUrl)
+    }
+
+    /** Extract a chapter from the current document of the in-app browser. */
+    fun extractFromHtml(html: String, sourceUrl: String): ImportResult {
+        classifyUrl(sourceUrl)?.let { return ImportResult.Failure(it) }
+        val canonical = canonicalWebUrl(sourceUrl)!!
+        val document = Jsoup.parse(html, canonical)
+        if (isAntibotPage(document)) {
+            return ImportResult.Failure(ImportError.of(ImportReason.ANTIBOT))
+        }
+
+        structuralEmptyNext(document, canonical)?.let { next ->
+            return ImportResult.StructuralEmpty(canonical, next)
+        }
+
+        val host = runCatching { java.net.URI(canonical).host }.getOrNull().orEmpty()
         val article = findContentElement(document, host)
-            ?: return@withContext ImportResult.Failure(pageFailure(document, sourceUrl))
+            ?: return ImportResult.Failure(pageFailure(document, canonical))
         val content = chapterContent(document, article)
         if (content.text().length < MIN_CHAPTER_CHARS) {
-            return@withContext ImportResult.Failure(pageFailure(document, sourceUrl))
+            return ImportResult.Failure(pageFailure(document, canonical))
         }
         // A page short enough to be a teaser that passed the length bar is not a chapter:
         // «продолжение доступно после подписки» must not become book text.
         if (isPaywallText(content.text())) {
-            return@withContext ImportResult.Failure(ImportError.of(ImportReason.PAYWALL))
+            return ImportResult.Failure(ImportError.of(ImportReason.PAYWALL))
         }
 
-        val safeHtml = Jsoup.clean(content.html(), sourceUrl, Safelist.relaxed())
+        val safeHtml = Jsoup.clean(content.html(), canonical, Safelist.relaxed())
         if (Jsoup.parseBodyFragment(safeHtml).body().text().length < MIN_CHAPTER_CHARS) {
-            return@withContext ImportResult.Failure(ImportError.of(ImportReason.EMPTY_CONTENT))
+            return ImportResult.Failure(ImportError.of(ImportReason.EMPTY_CONTENT))
         }
 
-        ImportResult.Success(
+        return ImportResult.Success(
             WebChapter(
                 title = extractTitle(document, article),
                 html = safeHtml,
-                sourceUrl = sourceUrl,
-                nextUrl = extractNextUrl(document, sourceUrl),
+                sourceUrl = canonical,
+                nextUrl = extractNextUrl(document, canonical),
             ),
         )
     }
@@ -109,24 +114,36 @@ object WebChapterImporter {
         else -> ImportError.of(ImportReason.EMPTY_CONTENT)
     }
 
-    /**
-     * Standard Ebooks announces section dividers as /text/part-N, titles them "Part II: ...",
-     * and links the following chapter with rel=next. These pages contain only a divider title,
-     * so the normal chapter quality guard correctly rejects them; this narrow signal lets the
-     * next-chapter flow skip only that declared structural page.
-     */
+    private val dividerHeading = Regex(
+        """(?iu)^(?:(?:part|book|act|часть|том|книга)\s+(?:[ivxlcdm]+|\d+)|пролог)(?:\s*[:.|–—-]\s*.+)?$""",
+    )
+    private val standardPart = Regex("^(/ebooks/[^/]+/[^/]+/text/)part-[0-9]+$")
+    private val standardTitle = Regex("(?i)^.+ - Part [ivxlcdm0-9]+: .+$")
+
     internal fun structuralEmptyNext(document: Document, sourceUrl: String): String? {
         val uri = runCatching { java.net.URI(sourceUrl) }.getOrNull() ?: return null
-        if (!uri.host.equals("standardebooks.org", ignoreCase = true)) return null
-        val sectionPrefix = Regex("^(/ebooks/[^/]+/[^/]+/text/)part-[0-9]+$")
-            .matchEntire(uri.path.orEmpty())?.groupValues?.get(1) ?: return null
-        if (!Regex("(?i)^.+ - Part [ivxlcdm0-9]+: .+$").matches(document.title().trim())) return null
-        val text = document.body()?.let(::cleanedContent)?.text().orEmpty()
-        if (text.length >= MIN_CHAPTER_CHARS) return null
-        if (isLoginRedirect(document, sourceUrl) || isPaywall(document) || isPaywallText(text)) return null
-        val next = extractNextUrl(document, sourceUrl) ?: return null
-        val nextPath = runCatching { java.net.URI(next).path.orEmpty() }.getOrNull().orEmpty()
-        if (!nextPath.startsWith(sectionPrefix) || nextPath == uri.path) return null
+        val standard = uri.host.equals("standardebooks.org", ignoreCase = true)
+        val section = if (standard) {
+            standardPart.matchEntire(uri.path.orEmpty())?.groupValues?.get(1) ?: return null
+        } else null
+        val title = document.title().trim()
+        val heading = (sequenceOf(title) + document.select("h1, h2").asSequence().map { it.text().trim() })
+            .firstOrNull(dividerHeading::matches)
+        if (heading == null && !(standard && standardTitle.matches(title))) return null
+        val body = cleanedContent(document.body())
+        val text = body.text()
+        if (text.length >= MIN_CHAPTER_CHARS || isLoginRedirect(document, sourceUrl) ||
+            isPaywall(document) || isPaywallText(text) || isAntibotPage(document)
+        ) return null
+        if (heading?.startsWith("Пролог", ignoreCase = true) == true) {
+            body.select("h1, h2, a[rel=next], a[rel=prev]").remove()
+            if (body.text().isNotBlank() && !body.text().equals(heading, ignoreCase = true)) return null
+        }
+        val next = extractNextUrl(document, sourceUrl, explicitOnly = true) ?: return null
+        if (section != null) {
+            val nextPath = java.net.URI(next).path.orEmpty()
+            if (!nextPath.startsWith(section) || nextPath == uri.path) return null
+        }
         return next
     }
 

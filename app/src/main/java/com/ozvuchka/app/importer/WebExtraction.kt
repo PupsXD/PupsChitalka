@@ -261,8 +261,9 @@ internal fun allowsWebRedirect(origin: String, target: String): Boolean {
 
 /** Words that mark a table-of-contents or other non-chapter link. */
 private val notNextText = Regex(
-    "(?iu)(содержан|оглавлен|список глав|все главы|назад|на главную|table of contents|contents|toc)",
+    "(?iu)(содержан|оглавлен|список глав|все главы|назад|на главную|table of contents|\\bcontents\\b|\\btoc\\b)",
 )
+private val notNextUrl = Regex("(?i)(?:^|[/?&=#_-])(?:toc|contents|table-of-contents|oglavlenie|soderzhanie)(?:$|[/?&=#_.-])")
 private val nextText = Regex("(?iu)(следующ|next|дальше|далее|вперёд|вперед)")
 
 /**
@@ -271,7 +272,7 @@ private val nextText = Regex("(?iu)(следующ|next|дальше|далее|
  * finally the current URL with its chapter number incremented. Only links on the same site
  * pass, and the current page itself and table-of-contents links are rejected.
  */
-internal fun extractNextUrl(document: Document, sourceUrl: String): String? {
+internal fun extractNextUrl(document: Document, sourceUrl: String, explicitOnly: Boolean = false): String? {
     val host = runCatching { canonicalWebUrl(sourceUrl)?.let { URI(it).host } }.getOrNull() ?: return null
 
     var explicitWrongBook = false
@@ -279,19 +280,24 @@ internal fun extractNextUrl(document: Document, sourceUrl: String): String? {
         val href = element?.absUrl("href").orEmpty()
         if (href.isEmpty()) return null
         val nextUrl = canonicalWebUrl(href) ?: return null
-        val nextHost = runCatching { URI(nextUrl).host }.getOrNull() ?: return null
+        val uri = runCatching { URI(nextUrl) }.getOrNull() ?: return null
+        val nextHost = uri.host ?: return null
         if (siteOf(nextHost) != siteOf(host) || nextUrl == sourceUrl) return null
         if (!allowsWebRedirect(sourceUrl, nextUrl)) {
             explicitWrongBook = true
             return null
         }
         val label = element!!.text()
-        if (notNextText.containsMatchIn(label) || notNextText.containsMatchIn(nextUrl)) return null
+        if (notNextText.containsMatchIn(label) || notNextUrl.containsMatchIn(uri.rawPath + uri.rawQuery?.let { "?$it" }.orEmpty())) return null
         // TOC pagination walks /page/N; a chapter link does not.
         if (isPageTurn(sourceUrl, nextUrl, labelledNext = nextText.containsMatchIn(label))) return null
         return nextUrl
     }
 
+    if (explicitOnly) {
+        return document.select("a[rel=next][href], link[rel=next][href]")
+            .firstNotNullOfOrNull(::accept)
+    }
     val byClass = document.select("a#next[href], a[rel=next][href], a[class*=next][href]")
         .filterNot { it.className().lowercase(Locale.ROOT).contains("prev") }
         // A bare number or a pager glyph names a table-of-contents page, not a chapter.
@@ -428,16 +434,17 @@ internal fun guessLegacyCharset(bytes: ByteArray): Charset {
 /** Markers of Cloudflare, DDoS-Guard and friends inside a challenge page. */
 private val antibotMarkers = listOf(
     "just a moment", "checking your browser", "attention required", "cf-browser-verification",
-    "cf_chl_", "challenge-platform", "cdn-cgi/challenge", "ddos-guard",
+    "cf_chl_", "challenge-platform", "cdn-cgi/challenge", "ddos-guard", "turnstile", "cf-turnstile",
 )
 
 /** The page is a bot challenge, not a chapter: short, no real content, with a known marker. */
 internal fun isAntibotPage(document: Document): Boolean {
     val title = document.title().lowercase(Locale.ROOT)
     val text = document.body()?.text().orEmpty()
-    if (text.length > 1_000) return false
+    if (text.length > 1_500) return false
     val lower = title + "\n" + text.lowercase(Locale.ROOT)
-    return antibotMarkers.any { lower.contains(it) }
+    val html = document.outerHtml().take(65_536).lowercase(Locale.ROOT)
+    return antibotMarkers.any { it in lower || it in html }
 }
 
 /** Paths that mean the site bounced us to its login page. */

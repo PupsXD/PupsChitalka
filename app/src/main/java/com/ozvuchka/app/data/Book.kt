@@ -58,6 +58,7 @@ data class Book(
     val addedAt: Long = System.currentTimeMillis(),
     val warnings: List<String> = emptyList(),
     val lastOpenedAt: Long = 0L,
+    val shelf: String = "",
 ) {
     /** Reading progress across the whole book, from 0 to 1. */
     val overallProgress: Float
@@ -84,3 +85,29 @@ fun chapterProgressOf(paragraphs: List<String>, paragraph: Int, offset: Int): Fl
     val length = paragraphs[index].length.coerceAtLeast(1)
     return ((index + offset.coerceIn(0, length).toFloat() / length) / paragraphs.size).coerceIn(0f, 1f)
 }
+
+data class BookMeta(
+    val id: String,
+    val title: String,
+    val author: String = "",
+    val format: String,
+    val source: String? = null,
+    val shelf: String = "",
+    val chapterCount: Int = 0,
+    val currentChapter: Int = 0,
+    val chapterProgress: Float = 0f,
+    val currentChapterTitle: String = "",
+    val addedAt: Long = 0L,
+    val lastOpenedAt: Long = 0L,
+    val isWebBook: Boolean = false,
+) {
+    val overallProgress: Float
+        get() = if (chapterCount <= 0) 0f else ((currentChapter + chapterProgress) / chapterCount).coerceIn(0f, 1f)
+}
+
+fun Book.toMeta() = BookMeta(
+    id = id, title = title, author = author, format = format, source = source, shelf = shelf,
+    chapterCount = chapters.size, currentChapter = currentChapter, chapterProgress = chapterProgress,
+    currentChapterTitle = chapters.getOrNull(currentChapter)?.title.orEmpty(),
+    addedAt = addedAt, lastOpenedAt = lastOpenedAt, isWebBook = chapters.any { it.sourceUrl != null },
+)
