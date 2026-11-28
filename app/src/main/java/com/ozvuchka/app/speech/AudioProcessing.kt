@@ -11,6 +11,7 @@ import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.math.tanh
@@ -183,71 +184,237 @@ internal object AudioShaping {
  * Two RBJ biquads, applied before the loudness gain, so the soft limiter still sees the final level.
  */
 internal object NarratorEq {
-    private const val RUMBLE_HZ = 75.0
-    private const val PRESENCE_HZ = 6_500.0
-    private const val PRESENCE_DB = 1.5
-    /** Butterworth: the flattest passband, no peak at the corner. */
-    private const val Q = 0.7071
-    /** Below this rate the presence shelf would sit at the edge of hearing, so only the high-pass runs. */
-    private const val PRESENCE_MIN_RATE = 16_000
-
-    fun apply(samples: FloatArray, sampleRate: Int) {
-        if (samples.isEmpty() || sampleRate <= 0) return
-        highPass(sampleRate).apply(samples)
-        if (sampleRate >= PRESENCE_MIN_RATE) presence(min(PRESENCE_HZ, sampleRate * 0.45), sampleRate).apply(samples)
-    }
-
-    private fun highPass(sampleRate: Int): Biquad {
-        val w0 = 2 * PI * RUMBLE_HZ / sampleRate
-        val cosine = cos(w0)
-        val alpha = sin(w0) / (2 * Q)
-        val a0 = 1 + alpha
-        return Biquad(
-            b0 = (1 + cosine) / 2 / a0,
-            b1 = -(1 + cosine) / a0,
-            b2 = (1 + cosine) / 2 / a0,
-            a1 = -2 * cosine / a0,
-            a2 = (1 - alpha) / a0,
-        )
-    }
-
-    /** A high shelf: flat below [hz], [PRESENCE_DB] louder above it. */
-    private fun presence(hz: Double, sampleRate: Int): Biquad {
-        val w0 = 2 * PI * hz / sampleRate
-        val cosine = cos(w0)
-        val amplitude = 10.0.pow(PRESENCE_DB / 40)
-        val alpha = sin(w0) / 2 * sqrt(2.0)
-        val edge = 2 * sqrt(amplitude) * alpha
-        val a0 = (amplitude + 1) - (amplitude - 1) * cosine + edge
-        return Biquad(
-            b0 = amplitude * ((amplitude + 1) + (amplitude - 1) * cosine + edge) / a0,
-            b1 = -2 * amplitude * ((amplitude - 1) + (amplitude + 1) * cosine) / a0,
-            b2 = amplitude * ((amplitude + 1) + (amplitude - 1) * cosine - edge) / a0,
-            a1 = 2 * ((amplitude - 1) - (amplitude + 1) * cosine) / a0,
-            a2 = ((amplitude + 1) - (amplitude - 1) * cosine - edge) / a0,
-        )
-    }
-
-    /** One section in transposed direct form II; coefficients are normalised by a0. */
-    private class Biquad(
-        private val b0: Double,
-        private val b1: Double,
-        private val b2: Double,
-        private val a1: Double,
-        private val a2: Double,
-    ) {
-        private var z1 = 0.0
-        private var z2 = 0.0
-
-        fun apply(samples: FloatArray) {
-            for (index in samples.indices) {
-                val x = samples[index].toDouble()
-                val y = b0 * x + z1
-                z1 = b1 * x - a1 * y + z2
-                z2 = b2 * x - a2 * y
-                samples[index] = y.toFloat()
+    fun apply(samples: FloatArray, sampleRate: Int, profile: AudioProfile = AudioProfile.SPEAKER) {
+        if (samples.isEmpty() || sampleRate < 1_000) return
+        Biquad.highPass(75.0, sampleRate).apply(samples)
+        when (profile) {
+            AudioProfile.NEUTRAL -> Unit
+            AudioProfile.WARM -> {
+                Biquad.peaking(220.0, sampleRate, 1.2).apply(samples)
+                if (sampleRate >= 16_000) Biquad.highShelf(6_000.0, sampleRate, -1.5).apply(samples)
+            }
+            AudioProfile.SPEAKER -> {
+                if (sampleRate >= 16_000) Biquad.highShelf(6_500.0, sampleRate, 1.5).apply(samples)
             }
         }
+    }
+}
+
+internal object EmotionFilter {
+    fun apply(samples: FloatArray, sampleRate: Int, tone: SpeechTone, strength: Float) {
+        if (samples.isEmpty() || sampleRate < 8_000 || strength <= 0f) return
+        val amount = strength.coerceAtMost(1f)
+        when (tone) {
+            SpeechTone.WHISPER -> {
+                Biquad.peaking(400.0, sampleRate, -2.5 * amount).apply(samples)
+                Biquad.highShelf(2_500.0, sampleRate, 1.2 * amount).apply(samples)
+            }
+            SpeechTone.THOUGHT -> Biquad.highShelf(2_800.0, sampleRate, -3.0 * amount).apply(samples)
+            SpeechTone.COLD -> {
+                Biquad.peaking(280.0, sampleRate, -1.8 * amount).apply(samples)
+                Biquad.peaking(2_400.0, sampleRate, 1.0 * amount).apply(samples)
+            }
+            else -> Unit
+        }
+    }
+}
+
+/** RBJ filters in transposed direct form II, with coefficients normalized by a0. */
+private class Biquad(
+    b0: Double, b1: Double, b2: Double, a0: Double, a1: Double, a2: Double,
+) {
+    private val b0 = b0 / a0
+    private val b1 = b1 / a0
+    private val b2 = b2 / a0
+    private val a1 = a1 / a0
+    private val a2 = a2 / a0
+
+    fun apply(samples: FloatArray) {
+        var z1 = 0.0
+        var z2 = 0.0
+        for (index in samples.indices) {
+            val x = samples[index].toDouble()
+            val y = b0 * x + z1
+            z1 = b1 * x - a1 * y + z2
+            z2 = b2 * x - a2 * y
+            samples[index] = y.toFloat()
+        }
+    }
+
+    companion object {
+        fun highPass(hz: Double, rate: Int): Biquad {
+            val w = 2 * PI * hz / rate
+            val c = cos(w)
+            val alpha = sin(w) / sqrt(2.0)
+            return Biquad((1 + c) / 2, -(1 + c), (1 + c) / 2, 1 + alpha, -2 * c, 1 - alpha)
+        }
+
+        fun peaking(hz: Double, rate: Int, db: Double): Biquad {
+            val w = 2 * PI * hz / rate
+            val a = 10.0.pow(db / 40)
+            val alpha = sin(w) / 2
+            val middle = -2 * cos(w)
+            return Biquad(1 + alpha * a, middle, 1 - alpha * a, 1 + alpha / a, middle, 1 - alpha / a)
+        }
+
+        fun highShelf(hz: Double, rate: Int, db: Double): Biquad {
+            val w = 2 * PI * hz / rate
+            val a = 10.0.pow(db / 40)
+            val c = cos(w)
+            val edge = sqrt(2 * a) * sin(w)
+            return Biquad(
+                a * ((a + 1) + (a - 1) * c + edge),
+                -2 * a * ((a - 1) + (a + 1) * c),
+                a * ((a + 1) + (a - 1) * c - edge),
+                (a + 1) - (a - 1) * c + edge,
+                2 * ((a - 1) - (a + 1) * c),
+                (a + 1) - (a - 1) * c - edge,
+            )
+        }
+    }
+}
+
+/**
+ * Time-domain pitch-synchronous overlap/add. Whole waveform pulses are moved closer together or
+ * further apart, so each pulse keeps its original spectrum and playback keeps its original length.
+ */
+internal object PitchShifter {
+    fun shift(samples: FloatArray, sampleRate: Int, pitchRatio: Float): FloatArray {
+        val input = if (samples.all { it in -1f..1f }) samples else FloatArray(samples.size) { i ->
+            samples[i].takeIf { it.isFinite() }?.coerceIn(-1f, 1f) ?: 0f
+        }
+        if (sampleRate < 8_000 || !pitchRatio.isFinite() || abs(pitchRatio - 1f) < 0.001f) return input
+        val ratio = pitchRatio.coerceIn(0.85f, 1.18f)
+        val hop = sampleRate / 100
+        if (input.size < 4 * hop) return input
+
+        val periods = IntArray((input.size + hop - 1) / hop)
+        for (frame in periods.indices) {
+            periods[frame] = findPeriod(input, sampleRate, frame * hop + hop / 2)
+        }
+        // Fill an isolated tracking dropout only when its neighbors agree on the pitch.
+        for (frame in 1 until periods.lastIndex) {
+            val left = periods[frame - 1]
+            val right = periods[frame + 1]
+            if (periods[frame] == 0 && left > 0 && right > 0 && abs(left - right) < left / 8) {
+                periods[frame] = (left + right) / 2
+            }
+        }
+
+        val output = input.copyOf()
+        var frame = 0
+        while (frame < periods.size) {
+            if (periods[frame] == 0) {
+                frame++
+                continue
+            }
+            val first = frame++
+            while (frame < periods.size && periods[frame] > 0 &&
+                abs(periods[frame] - periods[frame - 1]) < periods[frame - 1] / 3) frame++
+            if (frame - first >= 3) {
+                overlapVoiced(input, output, periods, hop, first * hop, min(input.size, frame * hop), ratio)
+            }
+        }
+        return output
+    }
+
+    /** Normalized, mean-free autocorrelation. Short lags win ties between a period and its multiples. */
+    private fun findPeriod(input: FloatArray, rate: Int, center: Int): Int {
+        val stride = max(1, rate / 8_000)
+        val minLag = rate / (stride * 420)
+        val maxLag = rate / (stride * 55)
+        val halfWindow = rate / 100
+        val from = center - halfWindow
+        val until = center + halfWindow
+        if (from - maxLag * stride / 2 < 0 || until + maxLag * stride / 2 >= input.size) return 0
+        val scores = FloatArray(maxLag + 1)
+        var strongest = 0f
+        for (lag in minLag..maxLag) {
+            var xSum = 0f
+            var ySum = 0f
+            var xx = 0f
+            var yy = 0f
+            var xy = 0f
+            var n = 0
+            val delay = lag * stride
+            val left = delay / 2
+            for (i in from until until step stride) {
+                val x = input[i - left]
+                val y = input[i + delay - left]
+                xSum += x
+                ySum += y
+                xx += x * x
+                yy += y * y
+                xy += x * y
+                n++
+            }
+            val powerX = xx - xSum * xSum / n
+            val powerY = yy - ySum * ySum / n
+            if (min(powerX, powerY) < n * 0.000004f) continue
+            val correlation = ((xy - xSum * ySum / n) / sqrt(powerX * powerY)).coerceIn(-1f, 1f)
+            scores[lag] = correlation
+            strongest = max(strongest, correlation)
+        }
+        val threshold = max(0.72f, strongest - 0.075f)
+        for (lag in minLag until maxLag) {
+            val peak = scores[lag]
+            if (peak < threshold || peak < scores[lag - 1] || peak < scores[lag + 1]) continue
+            val curvature = 2 * peak - scores[lag - 1] - scores[lag + 1]
+            val fractional = if (curvature > 0f) (scores[lag + 1] - scores[lag - 1]) / (2 * curvature) else 0f
+            return ((lag + fractional) * stride).roundToInt()
+        }
+        return 0
+    }
+
+    private fun overlapVoiced(
+        input: FloatArray, output: FloatArray, periods: IntArray, hop: Int, start: Int, end: Int, ratio: Float,
+    ) {
+        val marks = ArrayList<Int>()
+        var mark = peakNear(input, start + periods[start / hop] / 2, periods[start / hop] / 2, start, end)
+        while (mark < end) {
+            marks += mark
+            val period = periods[mark / hop]
+            if (mark + period >= end) break
+            mark = peakNear(input, mark + period, period / 6, mark + 1, end)
+        }
+        if (marks.size < 3) return
+
+        val sum = FloatArray(end - start)
+        val weights = FloatArray(sum.size)
+        var source = 0
+        var target = marks.first().toFloat()
+        while (target < end) {
+            while (source < marks.lastIndex && target >= (marks[source] + marks[source + 1]) * 0.5f) source++
+            val center = marks[source]
+            val period = periods[center / hop]
+            val radius = max(1, (period * 1.2f).roundToInt())
+            val destination = target.roundToInt()
+            val first = maxOf(-radius, start - destination, -center)
+            val last = minOf(radius, end - 1 - destination, input.lastIndex - center)
+            for (offset in first..last) {
+                val position = offset.toFloat() / radius
+                val shape = 1f - position * position
+                val weight = shape * shape
+                val index = destination + offset - start
+                sum[index] += input[center + offset] * weight
+                weights[index] += weight
+            }
+            target += period / ratio
+        }
+        for (i in sum.indices) {
+            if (weights[i] < 0.01f) continue
+            val mix = (min(i, sum.lastIndex - i).toFloat() / hop).coerceIn(0f, 1f)
+            val dry = input[start + i]
+            output[start + i] = (dry * (1 - mix) + sum[i] / weights[i] * mix).coerceIn(-1f, 1f)
+        }
+    }
+
+    private fun peakNear(input: FloatArray, center: Int, radius: Int, start: Int, end: Int): Int {
+        var peak = center.coerceIn(start, end - 1)
+        for (i in max(start, center - radius)..min(end - 1, center + radius)) {
+            if (input[i] > input[peak]) peak = i
+        }
+        return peak
     }
 }
 
@@ -259,11 +426,12 @@ internal class LoudnessMatcher(private val targetRms: Float = 0.085f) {
     private val averages = HashMap<String, Float>()
 
     @Synchronized
-    fun gainFor(voiceKey: String, segmentRms: Float): Float {
-        if (segmentRms <= 0f) return 1f
+    fun gainFor(voiceKey: String, segmentRms: Float, updateAverage: Boolean = true): Float {
         val previous = averages[voiceKey]
+        if (!updateAverage && previous != null) return (targetRms / previous).coerceIn(0.5f, 3.0f)
+        if (!segmentRms.isFinite() || segmentRms <= 0f) return 1f
         val average = if (previous == null) segmentRms else previous * 0.8f + segmentRms * 0.2f
-        averages[voiceKey] = average
+        if (updateAverage) averages[voiceKey] = average
         return (targetRms / average).coerceIn(0.5f, 3.0f)
     }
 }

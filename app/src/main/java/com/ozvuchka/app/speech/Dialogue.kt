@@ -3,6 +3,12 @@ package com.ozvuchka.app.speech
 /** A stretch of a paragraph read by one voice: a character's line or the author's words. */
 internal data class VoicePart(val start: Int, val end: Int, val speech: Boolean)
 
+internal data class SpeakerAssignment(
+    val role: SpeechRole,
+    val characterKey: String? = null,
+    val characterName: String? = null,
+)
+
 private val dialogueDashes = setOf('—', '–', '―')
 private const val SPEECH_END = ",.!?…:;"
 
@@ -227,7 +233,64 @@ internal class SpeakerTracker(private val cast: Cast = Cast.EMPTY) {
      */
     private var introduced: Clue? = null
 
-    fun rolesFor(paragraph: String, parts: List<VoicePart>, language: String): List<SpeechRole> {
+    fun rolesFor(paragraph: String, parts: List<VoicePart>, language: String): List<SpeechRole> =
+        assignmentsFor(paragraph, parts, language).map { it.role }
+
+    internal fun assignmentsFor(
+        paragraph: String,
+        parts: List<VoicePart>,
+        language: String,
+    ): List<SpeakerAssignment> {
+        if (parts.isEmpty()) return emptyList()
+        val result = MutableList(parts.size) { SpeakerAssignment(SpeechRole.NARRATOR) }
+        var from = 0
+        var previousSpeech: Int? = null
+        var previousAttribution: Clue? = null
+        for ((index, part) in parts.withIndex()) {
+            if (!part.speech) continue
+            val author = parts.getOrNull(index + 1)?.takeIf { !it.speech }
+            val attribution = author?.let {
+                val text = paragraph.substring(it.start, it.end)
+                if (attributes(paragraph, part, it) || hasSpeakingCue(text, language)) {
+                    subjectClue(text, language, cast, attribution = true)
+                } else null
+            }
+            val previous = previousSpeech
+            if (previous != null) {
+                val leading = parts[index - 1].takeUnless { it.speech }?.let {
+                    val text = paragraph.substring(it.start, it.end)
+                    if (text.endsWith(':')) beatClue(text, language, cast) else null
+                }
+                val currentAttribution = attribution ?: leading
+                val prior = previousAttribution
+                if (prior != null && currentAttribution != null && differentSpeakers(prior, currentAttribution)) {
+                    assignCluster(paragraph, parts, language, from, index, result)
+                    from = if (leading != null) index - 1 else index
+                    previousAttribution = null
+                }
+            }
+            previousSpeech = index
+            previousAttribution = attribution ?: previousAttribution
+        }
+        assignCluster(paragraph, parts, language, from, parts.size, result)
+        return result
+    }
+
+    private fun differentSpeakers(a: Clue, b: Clue): Boolean {
+        if (a.firstPerson != b.firstPerson) return true
+        if (a.name != null && b.name != null) return !sameName(a.name, b.name)
+        return a.gender != null && b.gender != null && a.gender != b.gender
+    }
+
+    private fun assignCluster(
+        paragraph: String,
+        allParts: List<VoicePart>,
+        language: String,
+        from: Int,
+        until: Int,
+        result: MutableList<SpeakerAssignment>,
+    ) {
+        val parts = allParts.subList(from, until)
         val speech = parts.filter { it.speech }.joinToString(" ") { paragraph.substring(it.start, it.end) }
         val authorWords = parts.filterNot { it.speech }.joinToString(" ") { paragraph.substring(it.start, it.end) }
         val calls = vocatives(speech, language, cast)
@@ -238,7 +301,7 @@ internal class SpeakerTracker(private val cast: Cast = Cast.EMPTY) {
         addressed = addresseeGender(speech, language, cast, calls) ?: turnedTo(authorWords, language, cast)
         lastLength = speech.length
         lastAsked = speech.trimEnd().trimEnd('.', '!').endsWith('?')
-        quoteOpen = leavesQuoteOpen(paragraph)
+        quoteOpen = until == allParts.size && leavesQuoteOpen(paragraph)
         // The one the narration brought in still has not spoken: they may answer next.
         introduced = beat?.takeIf { clue -> clue.gender != null && speaker?.gender != null && clue.gender != speaker.gender }
         beat = null
@@ -246,8 +309,12 @@ internal class SpeakerTracker(private val cast: Cast = Cast.EMPTY) {
         still = null
         mentioned.clear()
         afterLine(paragraph, parts.last(), speaker, language)
-        val role = speaker?.gender ?: SpeechRole.SPEECH
-        return parts.map { part -> if (part.speech) role else SpeechRole.NARRATOR }
+        val key = speaker?.name?.let(cast::canonical)
+        val name = key?.let(cast::displayName) ?: speaker?.name
+        val assignment = SpeakerAssignment(speaker?.gender ?: SpeechRole.SPEECH, key, name)
+        for (index in from until until) {
+            if (allParts[index].speech) result[index] = assignment
+        }
     }
 
     /**
@@ -367,7 +434,7 @@ internal class SpeakerTracker(private val cast: Cast = Cast.EMPTY) {
 
     private fun speakerFor(found: Clue, source: Source): Speaker {
         // «кричит кто-то из толпы»: someone new, not anyone in the conversation.
-        if (found.anonymous) return Speaker(found.gender, null)
+        if (found.firstPerson || found.anonymous) return Speaker(found.gender, null)
         // «Мама смотрела в тарелку.» — «…, — спросила она»: the one the narration just named.
         val clue = if (found.name == null && found.gender != null && (source == Source.ATTRIBUTION || source == Source.SELF)) {
             found.copy(name = mentioned[found.gender])

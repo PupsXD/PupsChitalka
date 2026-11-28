@@ -48,6 +48,8 @@ data class VoicePreset(
     val title: String,
     val description: String,
     val recommended: Boolean = false,
+    val isMale: Boolean? = null,
+    val tags: List<String> = emptyList(),
 )
 
 object VoiceCatalog {
@@ -63,22 +65,23 @@ object VoiceCatalog {
             title = if (female) "Женский ${sid + 1}" else "Мужской ${sid - 4}",
             description = if (female) "Supertonic · F${sid + 1}" else "Supertonic · M${sid - 4}",
             recommended = sid == 0 || sid == 5,
+            isMale = !female,
         )
     }
 
     /** The best-rated Kokoro v1.0 English voices; IDs follow sherpa-onnx voices.bin. */
     val kokoro: List<VoicePreset> = listOf(
-        VoicePreset(VoiceChoice(VoiceEngine.KOKORO, 3), "Heart", "American · female · A", recommended = true),
-        VoicePreset(VoiceChoice(VoiceEngine.KOKORO, 2), "Bella", "American · female · A−"),
-        VoicePreset(VoiceChoice(VoiceEngine.KOKORO, 6), "Nicole", "American · female · soft"),
-        VoicePreset(VoiceChoice(VoiceEngine.KOKORO, 21), "Emma", "British · female · B−"),
-        VoicePreset(VoiceChoice(VoiceEngine.KOKORO, 9), "Sarah", "American · female"),
-        VoicePreset(VoiceChoice(VoiceEngine.KOKORO, 5), "Kore", "American · female"),
-        VoicePreset(VoiceChoice(VoiceEngine.KOKORO, 16), "Michael", "American · male", recommended = true),
-        VoicePreset(VoiceChoice(VoiceEngine.KOKORO, 14), "Fenrir", "American · male"),
-        VoicePreset(VoiceChoice(VoiceEngine.KOKORO, 18), "Puck", "American · male"),
-        VoicePreset(VoiceChoice(VoiceEngine.KOKORO, 26), "George", "British · male"),
-        VoicePreset(VoiceChoice(VoiceEngine.KOKORO, 25), "Fable", "British · male"),
+        VoicePreset(VoiceChoice(VoiceEngine.KOKORO, 3), "Heart", "American · female · A", recommended = true, isMale = false),
+        VoicePreset(VoiceChoice(VoiceEngine.KOKORO, 2), "Bella", "American · female · A−", isMale = false),
+        VoicePreset(VoiceChoice(VoiceEngine.KOKORO, 6), "Nicole", "American · female · soft", isMale = false),
+        VoicePreset(VoiceChoice(VoiceEngine.KOKORO, 21), "Emma", "British · female · B−", isMale = false),
+        VoicePreset(VoiceChoice(VoiceEngine.KOKORO, 9), "Sarah", "American · female", isMale = false),
+        VoicePreset(VoiceChoice(VoiceEngine.KOKORO, 5), "Kore", "American · female", isMale = false),
+        VoicePreset(VoiceChoice(VoiceEngine.KOKORO, 16), "Michael", "American · male", recommended = true, isMale = true),
+        VoicePreset(VoiceChoice(VoiceEngine.KOKORO, 14), "Fenrir", "American · male", isMale = true),
+        VoicePreset(VoiceChoice(VoiceEngine.KOKORO, 18), "Puck", "American · male", isMale = true),
+        VoicePreset(VoiceChoice(VoiceEngine.KOKORO, 26), "George", "British · male", isMale = true),
+        VoicePreset(VoiceChoice(VoiceEngine.KOKORO, 25), "Fable", "British · male", isMale = true),
     )
 
     /** British Kokoro voices are trained on en-gb phonemes. */
@@ -88,9 +91,9 @@ object VoiceCatalog {
 
     /** The three Russian Kokoro voices; sveta is the flagship of the model. */
     val kokoroRu: List<VoicePreset> = listOf(
-        VoicePreset(VoiceChoice(VoiceEngine.KOKORO_RU, KokoroRu.SVETA), "Свэта", "Русский · женский · чище всех", recommended = true),
-        VoicePreset(VoiceChoice(VoiceEngine.KOKORO_RU, KokoroRu.MASHA), "Маша", "Русский · женский · мягче"),
-        VoicePreset(VoiceChoice(VoiceEngine.KOKORO_RU, KokoroRu.DIMA), "Дима", "Русский · мужской"),
+        VoicePreset(VoiceChoice(VoiceEngine.KOKORO_RU, KokoroRu.SVETA), "Свэта", "Русский · женский · чище всех", recommended = true, isMale = false),
+        VoicePreset(VoiceChoice(VoiceEngine.KOKORO_RU, KokoroRu.MASHA), "Маша", "Русский · женский · мягче", isMale = false),
+        VoicePreset(VoiceChoice(VoiceEngine.KOKORO_RU, KokoroRu.DIMA), "Дима", "Русский · мужской", isMale = true),
     )
 
     fun kokoroRuIsMale(speaker: Int): Boolean = KokoroRu.isMale(speaker)
@@ -119,22 +122,70 @@ object VoiceCatalog {
     )
 
     /** The most natural voices of each gender by UTMOS on the test passage. */
-    private val voskRecommended = setOf(28, 47, 34, 21, 49, 2, 48, 15)
+    private val voskRecommended = listOf(28, 47, 34, 21, 49, 2, 48, 15)
+
+    // Register and pace follow the comparison passage measured in docs/VOICE_CANDIDATES.md.
+    private val voskTimbres = mapOf(
+        28 to ("Ровный низкий тембр, отчётливая дикция" to listOf("Дикторский", "Глубокий")),
+        47 to ("Низкий тёплый тембр, чуть более быстрый темп" to listOf("Тёплый", "Спокойный")),
+        34 to ("Собранный голос с ясными согласными" to listOf("Чёткий")),
+        21 to ("Плотный тембр и размеренное фразирование" to listOf("Спокойный", "Выразительный")),
+        49 to ("Мягкий голос с плавными переходами" to listOf("Мягкий", "Тёплый")),
+        2 to ("Светлый тембр, ясно выделяет слова" to listOf("Чёткий", "Живой")),
+        48 to ("Мягкая подача, чуть более быстрый темп" to listOf("Спокойный", "Мягкий")),
+        15 to ("Мягкий, чуть более низкий тембр с выразительными акцентами" to listOf("Выразительный")),
+        0 to ("Сдержанная подача, средний регистр" to listOf("Спокойный")),
+        1 to ("Лёгкий тембр и мягкие согласные" to listOf("Мягкий")),
+        3 to ("Более высокий мужской регистр, чёткие окончания" to listOf("Чёткий")),
+        4 to ("Светлый тембр, негромкие акценты" to listOf("Спокойный")),
+        5 to ("Тёплый низкий регистр, быстрый темп" to listOf("Тёплый")),
+        6 to ("Низкий женский регистр и неторопливая речь" to listOf("Глубокий", "Спокойный")),
+        7 to ("Плотный голос с уверенной подачей" to listOf("Дикторский")),
+        8 to ("Неторопливый голос с плавным фразированием" to listOf("Спокойный", "Мягкий")),
+        9 to ("Ясный тембр и ровный ритм" to listOf("Чёткий")),
+        10 to ("Очень низкий голос с быстрым разговорным темпом" to listOf("Глубокий", "Живой")),
+        11 to ("Бархатистые окончания и плавная речь" to listOf("Тёплый", "Мягкий")),
+        12 to ("Низкий тембр и собранная подача" to listOf("Глубокий")),
+    )
 
     fun voskIsMale(speaker: Int): Boolean = speaker in voskMen
 
     /** Recommended voices first, then men and women by number. */
-    val vosk: List<VoicePreset> = (0 until VOSK_SPEAKERS)
-        .sortedWith(compareBy({ it !in voskRecommended }, { it !in voskMen }, { it }))
+    val vosk: List<VoicePreset> = (voskRecommended + (0 until VOSK_SPEAKERS)
+        .filterNot { it in voskRecommended }.sortedBy { it !in voskMen })
         .map { sid ->
             val male = sid in voskMen
             VoicePreset(
                 choice = VoiceChoice(VoiceEngine.VOSK, sid),
                 title = "${if (male) "Мужской" else "Женский"} №$sid",
-                description = "Vosk · ${if (male) "мужской" else "женский"}",
+                description = voskTimbres[sid]?.first ?: "Vosk · ${if (male) "мужской" else "женский"}",
                 recommended = sid in voskRecommended,
+                isMale = male,
+                tags = voskTimbres[sid]?.second.orEmpty(),
             )
         }
+
+    fun voskAutoCastPool(male: Boolean): List<VoiceChoice> =
+        vosk.filter { it.isMale == male }.map { it.choice }
+
+    fun roleVoicesFor(
+        narrator: VoiceChoice,
+        installedModels: Set<SpeechModel>,
+        systemVoices: List<SystemVoiceInfo> = emptyList(),
+    ): List<RoleVoice> {
+        val presets = when (narrator.engine) {
+            VoiceEngine.VOSK -> vosk
+            VoiceEngine.SUPERTONIC -> supertonic
+            VoiceEngine.KOKORO -> kokoro
+            VoiceEngine.KOKORO_RU -> kokoroRuRoleVoices(narrator.speaker, installedModels)
+            VoiceEngine.SYSTEM -> return systemVoices.filter { it.enginePackage == narrator.enginePackage }
+                .map { RoleVoice(VoiceChoice(VoiceEngine.SYSTEM, enginePackage = it.enginePackage, voiceName = it.name),
+                    it.name, SystemVoices.gender(it)) }
+        }
+        return presets.map { preset ->
+            RoleVoice(preset.choice, preset.title, preset.isMale?.let { if (it) SpeechRole.MALE else SpeechRole.FEMALE })
+        }
+    }
 
     fun presetTitle(choice: VoiceChoice): String? =
         (supertonic + kokoro + kokoroRu + vosk).firstOrNull { it.choice == choice }?.let {
@@ -149,7 +200,7 @@ object VoiceCatalog {
 }
 
 /** How characters' lines are voiced in one language. */
-enum class DialogueMode { OFF, SINGLE, BY_GENDER }
+enum class DialogueMode { OFF, SINGLE, BY_GENDER, AUTO_CAST }
 
 data class DialogueVoices(
     val mode: DialogueMode = DialogueMode.OFF,
@@ -162,11 +213,24 @@ data class DialogueVoices(
     fun voiceFor(role: SpeechRole, narrator: VoiceChoice): VoiceChoice = when (mode) {
         DialogueMode.OFF -> narrator
         DialogueMode.SINGLE -> if (role == SpeechRole.NARRATOR) narrator else single ?: narrator
-        DialogueMode.BY_GENDER -> when (role) {
+        DialogueMode.BY_GENDER, DialogueMode.AUTO_CAST -> when (role) {
             SpeechRole.MALE -> male ?: narrator
             SpeechRole.FEMALE -> female ?: narrator
             else -> narrator
         }
+    }
+
+    fun voiceFor(
+        role: SpeechRole,
+        narrator: VoiceChoice,
+        characterKey: String?,
+        characterVoices: Map<String, VoiceChoice>,
+    ): VoiceChoice {
+        if (mode == DialogueMode.OFF || role == SpeechRole.NARRATOR) return narrator
+        if (characterKey != null && (mode == DialogueMode.AUTO_CAST || mode == DialogueMode.BY_GENDER)) {
+            characterVoices[characterKey]?.let { return it }
+        }
+        return voiceFor(role, narrator)
     }
 
     /**
@@ -183,7 +247,7 @@ data class DialogueVoices(
         return when (mode) {
             DialogueMode.OFF -> this
             DialogueMode.SINGLE -> copy(single = kept(single, narrator) ?: pick(null, narrator))
-            DialogueMode.BY_GENDER -> {
+            DialogueMode.BY_GENDER, DialogueMode.AUTO_CAST -> {
                 val man = kept(male, narrator) ?: pick(SpeechRole.MALE, narrator)
                 copy(male = man, female = kept(female, narrator, man) ?: pick(SpeechRole.FEMALE, narrator, man))
             }
@@ -197,7 +261,7 @@ data class DialogueVoices(
     fun sameAsNarrator(narrator: VoiceChoice): List<SpeechRole> = when (mode) {
         DialogueMode.OFF -> emptyList()
         DialogueMode.SINGLE -> listOfNotNull(SpeechRole.SPEECH.takeIf { single == null || single == narrator })
-        DialogueMode.BY_GENDER -> listOfNotNull(
+        DialogueMode.BY_GENDER, DialogueMode.AUTO_CAST -> listOfNotNull(
             SpeechRole.MALE.takeIf { male == null || male == narrator },
             SpeechRole.FEMALE.takeIf { female == null || female == narrator },
         )
@@ -210,6 +274,8 @@ data class RoleVoice(val choice: VoiceChoice, val title: String, val gender: Spe
 /** How strongly characters' lines show their [SpeechTone]: «Эмоции в репликах». */
 enum class EmotionLevel(val strength: Float) { OFF(0f), SUBTLE(0.5f), VIVID(1f) }
 
+enum class AudioProfile { NEUTRAL, WARM, SPEAKER }
+
 /** Narration preferences shared by the reader UI and the playback service. */
 data class SpeechSettings(
     val russianVoice: VoiceChoice,
@@ -221,6 +287,8 @@ data class SpeechSettings(
     val russianDialogue: DialogueVoices = DialogueVoices(),
     val englishDialogue: DialogueVoices = DialogueVoices(),
     val emotions: EmotionLevel = EmotionLevel.OFF,
+    val audioProfile: AudioProfile = AudioProfile.NEUTRAL,
+    val favoriteVoices: Set<String> = emptySet(),
 ) {
     fun voiceFor(language: String): VoiceChoice = if (language == "en") englishVoice else russianVoice
 
@@ -269,6 +337,9 @@ data class SpeechSettings(
                 englishDialogue = loadDialogue(prefs, "En"),
                 emotions = runCatching { EmotionLevel.valueOf(prefs.getString("emotions", null) ?: "OFF") }
                     .getOrDefault(EmotionLevel.OFF),
+                audioProfile = runCatching { AudioProfile.valueOf(prefs.getString("audioProfile", null).orEmpty()) }
+                    .getOrDefault(AudioProfile.NEUTRAL),
+                favoriteVoices = prefs.getStringSet("favoriteVoices", null)?.toSet().orEmpty(),
             )
         }
 
@@ -298,6 +369,8 @@ data class SpeechSettings(
                 .putDialogue("Ru", settings.russianDialogue)
                 .putDialogue("En", settings.englishDialogue)
                 .putString("emotions", settings.emotions.name)
+                .putString("audioProfile", settings.audioProfile.name)
+                .putStringSet("favoriteVoices", settings.favoriteVoices.toSet())
                 .apply()
         }
     }

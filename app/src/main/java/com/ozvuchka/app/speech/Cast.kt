@@ -12,6 +12,8 @@ data class CastMember(
     val mentions: Int,
     /** The reader set this gender by hand. */
     val chosen: Boolean = false,
+    val voice: VoiceChoice? = null,
+    val key: String = Cast.normalize(name),
 )
 
 /**
@@ -29,11 +31,14 @@ class Cast internal constructor(
     /** Names by how often they appear, spelled as in the book. */
     private val mentions: Map<String, Pair<String, Int>>,
     private val chosen: Map<String, SpeechRole> = emptyMap(),
+    val protagonistGender: SpeechRole? = null,
+    private val chosenVoices: Map<String, VoiceChoice> = emptyMap(),
 ) {
     /** The gender of a name, spelled in any case the book uses: «Вэнь Цин», «голос Маши», “Mary’s”. */
     fun genderOf(name: String): SpeechRole? {
         val key = normalize(name)
         if (key.isEmpty()) return null
+        (chosen[canonical(key)] ?: chosen[key])?.let { return it }
         val variants = nominatives(key)
         // «Нины», «Нину»: a name in another case is the character the book names more often in the
         // nominative. What the text says next to the form itself is mostly about someone else —
@@ -71,6 +76,38 @@ class Cast internal constructor(
     /** The genders the reader set, by name; lets narration notice a change. */
     internal val choices: Map<String, SpeechRole> get() = chosen
 
+    internal val voiceChoices: Map<String, VoiceChoice> get() = chosenVoices
+
+    fun withVoiceChoices(voices: Map<String, VoiceChoice>): Cast =
+        if (voices.isEmpty() && chosenVoices.isEmpty()) this
+        else Cast(learned, nameWords, commonWords, mentions, chosen, protagonistGender,
+            voices.mapKeys { canonical(it.key) })
+
+    fun voiceOf(name: String): VoiceChoice? = chosenVoices[canonical(name)]
+
+    fun displayName(canonicalKey: String): String? = mentions[canonicalKey]?.first
+
+    fun assignVoices(narrator: VoiceChoice, pool: List<RoleVoice>): Map<String, VoiceChoice> {
+        val result = chosenVoices.toMutableMap()
+        val candidates = pool.filter { it.choice != narrator }.distinctBy { it.choice }.groupBy { it.gender }
+        val reserved = chosenVoices.values.toSet()
+        val usedByGender = HashMap<SpeechRole, MutableSet<VoiceChoice>>()
+        for (character in members(minMentions = 1)) {
+            if (character.key in result) continue
+            val gender = character.gender ?: continue
+            val voices = candidates[gender].orEmpty()
+            if (voices.isEmpty()) continue
+            val used = usedByGender.getOrPut(gender) { reserved.toMutableSet() }
+            val voice = voices.firstOrNull { it.choice !in used } ?: run {
+                used.clear()
+                voices.first()
+            }
+            result[character.key] = voice.choice
+            used += voice.choice
+        }
+        return result
+    }
+
     internal fun knowsName(key: String): Boolean = key in nameWords
 
     internal fun isCommon(key: String): Boolean = key in commonWords
@@ -78,20 +115,20 @@ class Cast internal constructor(
     /** The book's characters, most mentioned first; «Маши» and «Машу» count for «Маша». */
     fun members(minMentions: Int = 3): List<CastMember> {
         val counts = HashMap<String, Int>()
-        for ((key, value) in mentions) {
-            val base = nominatives(key).firstOrNull { variant -> (mentions[variant]?.second ?: 0) > value.second } ?: key
-            counts.merge(base, value.second, Int::plus)
-        }
+        for ((key, value) in mentions) counts.merge(canonical(key), value.second, Int::plus)
+        for (key in chosen.keys + chosenVoices.keys) counts.putIfAbsent(key, 0)
         return counts.entries
-            .filter { (key, count) -> count >= minMentions || key in chosen }
-            .sortedByDescending { it.value }
-            .map { (key, count) -> CastMember(mentions[key]?.first ?: key, lookup(key), count, chosen = key in chosen) }
+            .filter { (key, count) -> count >= minMentions || key in chosen || key in chosenVoices }
+            .sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key })
+            .map { (key, count) ->
+                CastMember(displayName(key) ?: key, genderOf(key), count, key in chosen, chosenVoices[key], key)
+            }
     }
 
     /** The same cast with genders the reader set by hand; they win over what the text suggests. */
     fun withChoices(choices: Map<String, SpeechRole>): Cast =
         if (choices.isEmpty() && chosen.isEmpty()) this
-        else Cast(learned, nameWords, commonWords, mentions, choices.mapKeys { normalize(it.key) })
+        else Cast(learned, nameWords, commonWords, mentions, choices.mapKeys { canonical(it.key) }, protagonistGender, chosenVoices)
 
     companion object {
         val EMPTY = Cast(emptyMap(), emptySet(), emptySet(), emptyMap())
@@ -152,6 +189,7 @@ class Cast internal constructor(
             // Pass 2: names next to what tells their gender.
             val votes = HashMap<String, IntArray>()
             val spelled = HashMap<String, Pair<String, Int>>()
+            val protagonistVotes = IntArray(2)
             fun vote(name: List<Word>, gender: SpeechRole, weight: Int) {
                 val keys = listOf(name.joinToString(" ") { it.key }) + if (name.size > 1) name.map { it.key } else emptyList()
                 for (key in keys) {
@@ -161,6 +199,17 @@ class Cast internal constructor(
             }
             for (paragraph in paragraphs) {
                 val english = detectSpeechLanguage(paragraph, "ru") == "en"
+                if (!english) {
+                    val narration = dialogueParts(paragraph, "ru")
+                        ?.filterNot { it.speech }
+                        ?.map { paragraph.substring(it.start, it.end) }
+                        ?: listOf(paragraph)
+                    for (span in narration) {
+                        for (gender in firstPersonNarrationGenders(span)) {
+                            protagonistVotes[if (gender == SpeechRole.FEMALE) 0 else 1]++
+                        }
+                    }
+                }
                 val words = words(paragraph)
                 val common = if (english) COMMON_EN else COMMON_RU
                 var index = 0
@@ -189,7 +238,13 @@ class Cast internal constructor(
                     male > 0 && male >= female * 3 -> learned[key] = SpeechRole.MALE
                 }
             }
-            return Cast(learned, nameWords, commonWords, spelled)
+            val (female, male) = protagonistVotes
+            val protagonist = when {
+                female > 0 && female >= male * 3 -> SpeechRole.FEMALE
+                male > 0 && male >= female * 3 -> SpeechRole.MALE
+                else -> null
+            }
+            return Cast(learned, nameWords, commonWords, spelled, protagonistGender = protagonist)
         }
 
         private fun nameRun(words: List<Word>, index: Int, cast: Cast, common: Set<String>): List<Word> {
@@ -342,7 +397,9 @@ object BookCasts {
     private val learning = Any()
 
     /** The book's characters with the reader's choices; learns them now if nobody has yet. */
-    fun forBook(context: Context, book: Book): Cast = learnedFor(book).withChoices(CastStore.choices(context, book.id))
+    fun forBook(context: Context, book: Book): Cast = learnedFor(book)
+        .withChoices(CastStore.choices(context, book.id))
+        .withVoiceChoices(CastStore.voiceChoices(context, book.id))
 
     /** Learns the book's characters unless they are known already. Call off the main thread. */
     fun prepare(book: Book) {
@@ -405,8 +462,32 @@ object CastStore {
         editor.apply()
     }
 
+    fun voiceChoices(context: Context, bookId: String): Map<String, VoiceChoice> {
+        val raw = prefs(context).getString("$bookId:voices", null) ?: return emptyMap()
+        return runCatching {
+            val json = JSONObject(raw)
+            json.keys().asSequence().mapNotNull { name ->
+                VoiceChoice.decode(json.optString(name))?.let { Cast.normalize(name) to it }
+            }.toMap()
+        }.getOrDefault(emptyMap())
+    }
+
+    @Synchronized
+    fun chooseVoice(context: Context, bookId: String, name: String, voice: VoiceChoice?) {
+        val choices = voiceChoices(context, bookId).toMutableMap()
+        val nameKey = Cast.normalize(name)
+        if (nameKey.isEmpty()) return
+        if (voice == null) choices.remove(nameKey) else choices[nameKey] = voice
+        val editor = prefs(context).edit()
+        val prefKey = "$bookId:voices"
+        if (choices.isEmpty()) editor.remove(prefKey)
+        else editor.putString(prefKey, JSONObject(choices.mapValues { it.value.encode() }).toString())
+        editor.apply()
+    }
+
+    @Synchronized
     fun clearBook(context: Context, bookId: String) {
-        prefs(context).edit().remove(bookId).apply()
+        prefs(context).edit().remove(bookId).remove("$bookId:voices").apply()
     }
 
     private fun prefs(context: Context) = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)

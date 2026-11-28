@@ -41,8 +41,10 @@ import com.ozvuchka.app.importer.ImportReason
 import com.ozvuchka.app.importer.ImportResult
 import com.ozvuchka.app.importer.WebChapterImporter
 import com.ozvuchka.app.importer.toBookChapter
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -75,6 +77,9 @@ data class NarrationState(
     val isPreview: Boolean = false,
     /** Changes with every new message, so the UI can show the same text twice. */
     val messageId: Long = 0,
+    val speakerName: String? = null,
+    val tone: SpeechTone = SpeechTone.NEUTRAL,
+    val segmentText: String? = null,
 ) {
     val active: Boolean get() = phase == NarrationPhase.PREPARING || phase == NarrationPhase.PLAYING || phase == NarrationPhase.PAUSED
     val isPlaying: Boolean get() = phase == NarrationPhase.PLAYING || phase == NarrationPhase.PREPARING
@@ -180,6 +185,19 @@ object NarrationController {
     fun next(context: Context) = command(context, NarrationService.ACTION_NEXT)
     fun previous(context: Context) = command(context, NarrationService.ACTION_PREVIOUS)
 
+    fun seekBy(context: Context, seconds: Float) {
+        if (!state.value.active || !seconds.isFinite() || seconds == 0f) return
+        val app = context.applicationContext
+        val action = if (seconds < 0f) NarrationService.ACTION_REWIND else NarrationService.ACTION_FORWARD
+        runCatching {
+            app.startService(Intent(app, NarrationService::class.java).setAction(action)
+                .putExtra(NarrationService.EXTRA_SECONDS, seconds))
+        }
+    }
+
+    fun rewind(context: Context) = seekBy(context, -15f)
+    fun fastForward(context: Context) = seekBy(context, 15f)
+
     /** Minutes until a gentle fade-out; 0 turns the timer off; -1 stops at the end of the chapter. */
     fun setSleepTimer(context: Context, minutes: Int) {
         if (!state.value.active) return
@@ -238,7 +256,6 @@ class NarrationService : Service(), NarrationPlayer.Listener {
     private var book: Book? = null
     private var source: BookSegmentSource? = null
     private var pronunciations = PronunciationDictionary.EMPTY
-    private var previewSource: SegmentSource? = null
     private var settings: SpeechSettings? = null
     private var state = NarrationState()
     private var foreground = false
@@ -253,6 +270,24 @@ class NarrationService : Service(), NarrationPlayer.Listener {
     private val idleStop = Runnable { finish(save = true) }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var fetchingChapter = false
+    private var requestGeneration = 0L
+    private var preparation: Job? = null
+    private var pauseAfterPreparation = false
+    private var preparingRequest: NarrationController.PlayRequest? = null
+    private var castVoices = CharacterVoices()
+
+    private data class CharacterVoices(
+        val russian: Map<String, VoiceChoice> = emptyMap(),
+        val english: Map<String, VoiceChoice> = emptyMap(),
+    )
+
+    private data class PreparedPlayback(
+        val source: SegmentSource,
+        val index: Int,
+        val settings: SpeechSettings,
+        val pronunciations: PronunciationDictionary,
+        val voices: CharacterVoices = CharacterVoices(),
+    )
 
     // Shake to extend the sleep timer: listened to only near its end, so the sensor costs nothing otherwise.
     private var sensorManager: SensorManager? = null
@@ -341,7 +376,7 @@ class NarrationService : Service(), NarrationPlayer.Listener {
                 val request = NarrationController.take()
                 when {
                     request != null -> startRequest(request)
-                    !player.isActive -> {
+                    !state.active -> {
                         // Started with startForegroundService(): Android requires startForeground()
                         // even when there turns out to be nothing to play.
                         if (ensureForeground()) {
@@ -352,20 +387,21 @@ class NarrationService : Service(), NarrationPlayer.Listener {
                     }
                 }
             }
-            ACTION_PAUSE -> if (player.isActive) pausePlayback() else stopSelf(startId)
-            ACTION_RESUME -> if (player.isActive) resumePlayback() else stopSelf(startId)
+            ACTION_PAUSE -> if (state.active) pausePlayback() else stopSelf(startId)
+            ACTION_RESUME -> if (state.active) resumePlayback() else stopSelf(startId)
             ACTION_TOGGLE -> when {
-                !player.isActive -> stopSelf(startId)
-                player.isPaused -> resumePlayback()
+                !state.active -> stopSelf(startId)
+                state.phase == NarrationPhase.PAUSED || pauseAfterPreparation -> resumePlayback()
                 else -> pausePlayback()
             }
             ACTION_NEXT -> skip(+1)
             ACTION_PREVIOUS -> skip(-1)
-            ACTION_REWIND -> seekBy(-15f)
+            ACTION_REWIND -> seekBy(intent.getFloatExtra(EXTRA_SECONDS, -15f))
+            ACTION_FORWARD -> seekBy(intent.getFloatExtra(EXTRA_SECONDS, 15f))
             ACTION_STOP -> finish(save = true)
             ACTION_SLEEP -> setSleep(intent.getIntExtra(EXTRA_MINUTES, 0))
             ACTION_SETTINGS -> restartWithNewSettings()
-            else -> if (!player.isActive) stopSelf(startId)
+            else -> if (!state.active) stopSelf(startId)
         }
         return START_NOT_STICKY
     }
@@ -373,6 +409,7 @@ class NarrationService : Service(), NarrationPlayer.Listener {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        cancelPreparation()
         scope.cancel()
         disarmShakeWindow()
         handler.removeCallbacksAndMessages(null)
@@ -393,81 +430,172 @@ class NarrationService : Service(), NarrationPlayer.Listener {
         hub.hold()
         handler.removeCallbacks(idleStop)
         cancelSleep(publishState = false)
-        // A new book, chapter or preview replaces the session: keep where the old one was.
-        if (player.isActive && book != null) saveNow()
+        if (player.isActive && state.segmentText != null) saveNow()
+        player.stop()
+        val target = request.book
+        val previewTitle = if (request.preview != null) "Пример голоса" else "Пример диалога"
+        source = null
+        book = target
+        shownChapter = null
+        state = NarrationState(
+            phase = NarrationPhase.PREPARING,
+            bookId = target?.id,
+            bookTitle = target?.title ?: previewTitle,
+            chapterIndex = request.chapter.takeIf { target != null },
+            chapterTitle = target?.chapters?.getOrNull(request.chapter)?.title,
+            paragraphIndex = request.paragraph.takeIf { target != null },
+            textOffset = request.offset,
+            isPreview = target == null,
+        )
+        cancelPreparation()
+        if (!ensureForeground()) return
+        publish(state)
+        resumeOnFocusGain = false
+        requestFocus()
+        registerNoisy()
+        preparePlayback(request)
+    }
+
+    private fun cancelPreparation() {
+        requestGeneration++
+        preparation?.cancel()
+        preparation = null
+        preparingRequest = null
+        pauseAfterPreparation = false
+    }
+
+    private fun preparePlayback(
+        request: NarrationController.PlayRequest,
+        previousSource: BookSegmentSource? = null,
+        previousIndex: Int = 0,
+        keepPaused: Boolean = false,
+    ) {
+        cancelPreparation()
+        preparingRequest = request
+        pauseAfterPreparation = keepPaused
+        val generation = requestGeneration
+        preparation = scope.launch {
+            try {
+                val prepared = withContext(Dispatchers.Default) {
+                    prepare(request, previousSource, previousIndex)
+                }
+                if (generation != requestGeneration) return@launch
+                val paused = pauseAfterPreparation || state.phase == NarrationPhase.PAUSED
+                pauseAfterPreparation = false
+                preparation = null
+                preparingRequest = null
+                settings = prepared.settings
+                pronunciations = prepared.pronunciations
+                castVoices = prepared.voices
+                lastIndex = prepared.index
+
+                val target = request.book
+                if (target != null) {
+                    val nextSource = prepared.source as BookSegmentSource
+                    val latest = book ?: target
+                    if (nextSource !== previousSource) {
+                        latest.chapters.drop(target.chapters.size).forEach(nextSource::append)
+                        prepareGrowth(nextSource, latest)
+                    }
+                    source = nextSource
+                }
+                playPrepared(prepared.source, lastIndex, prepared.settings, paused)
+                if (paused) publish(state.copy(phase = NarrationPhase.PAUSED))
+                updateSession()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (generation == requestGeneration) {
+                    Log.w(TAG, "Narration preparation failed", error)
+                    finish(save = false, error = error.message ?: "Не удалось подготовить озвучку")
+                }
+            }
+        }
+    }
+
+    private fun prepare(
+        request: NarrationController.PlayRequest,
+        previousSource: BookSegmentSource?,
+        previousIndex: Int,
+    ): PreparedPlayback {
         val loaded = SpeechSettings.load(this)
         val preview = request.preview
         val sample = request.previewParagraphs
-        if (preview != null) {
-            book = null
-            source = null
-            val voice = request.previewVoice ?: loaded.voiceFor(preview.language)
-            // A single voice is being auditioned: no character voices in the way.
-            settings = if (preview.language == "en") {
-                loaded.copy(englishVoice = voice, englishDialogue = DialogueVoices())
-            } else {
-                loaded.copy(russianVoice = voice, russianDialogue = DialogueVoices())
+        val target = request.book
+        val result = when {
+            preview != null -> {
+                val voice = request.previewVoice ?: loaded.voiceFor(preview.language)
+                val previewSettings = if (preview.language == "en") {
+                    loaded.copy(englishVoice = voice, englishDialogue = DialogueVoices())
+                } else {
+                    loaded.copy(russianVoice = voice, russianDialogue = DialogueVoices())
+                }
+                PreparedPlayback(SingleSegmentSource(preview), 0, previewSettings,
+                    request.pronunciations ?: PronunciationDictionary.EMPTY)
             }
-            pronunciations = request.pronunciations ?: PronunciationDictionary.EMPTY
-            previewSource = SingleSegmentSource(preview)
-            state = NarrationState(phase = NarrationPhase.PREPARING, bookTitle = "Пример голоса", isPreview = true)
-        } else if (sample != null) {
-            book = null
-            source = null
-            settings = loaded
-            pronunciations = PronunciationDictionary.EMPTY
-            previewSource = BookSegmentSource(listOf(Chapter("", sample)), 0, splitDialogue = true)
-            state = NarrationState(phase = NarrationPhase.PREPARING, bookTitle = "Пример диалога", isPreview = true)
-        } else {
-            val target = request.book ?: return
-            book = target
-            previewSource = null
-            settings = loaded
-            pronunciations = PronunciationStore.load(this, target.id)
-            val bookSource = BookSegmentSource(target.chapters, request.chapter, splitDialogue = loaded.splitsDialogue, cast = castFor(target, loaded))
-            prepareGrowth(bookSource, target)
-            source = bookSource
-            lastIndex = bookSource.indexOf(request.chapter, request.paragraph, request.offset)
-            val chapter = target.chapters.getOrNull(request.chapter)
-            state = NarrationState(
-                phase = NarrationPhase.PREPARING,
-                bookId = target.id,
-                bookTitle = target.title,
-                chapterIndex = request.chapter,
-                chapterTitle = chapter?.title,
-            )
+            sample != null -> {
+                val cast = if (loaded.splitsDialogue) Cast.learn(sample) else Cast.EMPTY
+                PreparedPlayback(BookSegmentSource(listOf(Chapter("", sample)), 0, splitDialogue = true, cast = cast),
+                    0, loaded, PronunciationDictionary.EMPTY, characterVoices(cast, loaded))
+            }
+            else -> {
+                requireNotNull(target)
+                val dictionary = PronunciationStore.load(this, target.id)
+                val cast = if (loaded.splitsDialogue) BookCasts.forBook(this, target) else Cast.EMPTY
+                val voices = characterVoices(cast, loaded)
+                if (previousSource != null && previousSource.splitDialogue == loaded.splitsDialogue &&
+                    previousSource.cast.choices == cast.choices && previousSource.cast.voiceChoices == cast.voiceChoices &&
+                    previousSource.cast.protagonistGender == cast.protagonistGender) {
+                    PreparedPlayback(previousSource, previousIndex, loaded, dictionary, voices)
+                } else {
+                    val here = previousSource?.get(previousIndex)
+                    val chapter = here?.chapter ?: request.chapter
+                    val nextSource = BookSegmentSource(target.chapters, chapter, loaded.splitsDialogue, cast)
+                    val index = nextSource.indexOf(chapter, here?.paragraph ?: request.paragraph, here?.start ?: request.offset)
+                    PreparedPlayback(nextSource, index, loaded, dictionary, voices)
+                }
+            }
         }
-        if (!ensureForeground()) return
-        requestFocus()
-        registerNoisy()
-        publish(state)
-        updateSession()
-        val activeSettings = settings ?: return
-        val previewLanguage = preview?.language ?: sample?.let { dominantLanguage(it) }
-        val voiceCheck = activeSettings.voiceFor(previewLanguage ?: dominantBookLanguage())
-        if (!hub.isAvailable(voiceCheck, activeSettings) && !hub.isAvailable(VoiceChoice(VoiceEngine.SUPERTONIC), activeSettings)) {
-            finish(save = false, error = "Сначала скачайте голос в настройках озвучки")
-            return
+        val language = preview?.language ?: sample?.let { dominantLanguage(it) }
+            ?: dominantLanguage(target?.chapters?.getOrNull(request.chapter)?.paragraphs.orEmpty())
+        if (!hub.isAvailable(result.settings.voiceFor(language), result.settings) &&
+            !hub.isAvailable(VoiceChoice(VoiceEngine.SUPERTONIC), result.settings)) {
+            throw VoiceUnavailableException("Сначала скачайте голос в настройках озвучки")
         }
-        if (preview != null || sample != null) {
-            player.play(previewSource!!, 0, activeSettings, pronunciations = pronunciations)
-        } else {
-            player.play(source!!, lastIndex, activeSettings, pronunciations = pronunciations)
-        }
+        return result
     }
 
-    /** Characters matter only when their lines get their own voices. */
-    private fun castFor(book: Book, settings: SpeechSettings): Cast =
-        if (settings.voicesCharacters) BookCasts.forBook(this, book) else Cast.EMPTY
+    private fun characterVoices(cast: Cast, settings: SpeechSettings): CharacterVoices {
+        val systemPools = HashMap<String, List<SystemVoiceInfo>>()
+        val installedModels by lazy { SpeechModel.entries.filter { SpeechModels.isInstalled(this, it) }.toSet() }
+        fun assign(language: String): Map<String, VoiceChoice> {
+            val dialogue = settings.dialogueFor(language)
+            if (dialogue.mode != DialogueMode.AUTO_CAST) return cast.voiceChoices
+            var narrator = narratorFor(settings, language, SpeechRole.NARRATOR)
+            val system = if (narrator.engine == VoiceEngine.SYSTEM) {
+                systemPools.getOrPut(narrator.enginePackage) {
+                    SystemVoices.voices(this, SystemEngineInfo(narrator.enginePackage, narrator.enginePackage))
+                }.filter { it.language.substringBefore('-').substringBefore('_') == language && !it.notInstalled }
+            } else emptyList()
+            if (narrator.engine == VoiceEngine.SYSTEM && narrator.voiceName.isEmpty()) {
+                system.firstOrNull { it.isDefault }?.let { narrator = narrator.copy(voiceName = it.name) }
+            }
+            return cast.assignVoices(narrator, VoiceCatalog.roleVoicesFor(narrator, installedModels, system))
+        }
+        return CharacterVoices(assign("ru"), assign("en"))
+    }
 
-    private fun dominantBookLanguage(): String {
-        val target = book ?: return "ru"
-        val chapter = state.chapterIndex ?: 0
-        return dominantLanguage(target.chapters.getOrNull(chapter)?.paragraphs.orEmpty())
+    private fun playPrepared(
+        segments: SegmentSource, index: Int, loaded: SpeechSettings, paused: Boolean = false,
+    ) {
+        player.play(segments, index, loaded, stopAtChapterEnd = state.sleepAtChapterEnd,
+            pronunciations = pronunciations, characterVoices = castVoices.russian,
+            englishCharacterVoices = castVoices.english, initiallyPaused = paused)
     }
 
     private fun pausePlayback(keepFocus: Boolean = false) {
-        if (!player.isActive || player.isPaused) return
+        if (!state.active || state.phase == NarrationPhase.PAUSED) return
+        if (preparation != null) pauseAfterPreparation = true
         player.pause()
         onPaused(keepFocus)
     }
@@ -475,7 +603,7 @@ class NarrationService : Service(), NarrationPlayer.Listener {
     /** Bookkeeping after the player stopped sound, whoever paused it. */
     private fun onPaused(keepFocus: Boolean = false) {
         if (!keepFocus) abandonFocus()
-        saveNow()
+        if (state.segmentText != null) saveNow()
         publish(state.copy(phase = NarrationPhase.PAUSED))
         updateSession()
         handler.removeCallbacks(idleStop)
@@ -483,7 +611,7 @@ class NarrationService : Service(), NarrationPlayer.Listener {
     }
 
     private fun resumePlayback() {
-        if (!player.isActive) return
+        if (!state.active) return
         if (!requestFocus()) {
             publish(state.copy(message = "Звук занят другим приложением или звонком"))
             return
@@ -494,12 +622,15 @@ class NarrationService : Service(), NarrationPlayer.Listener {
             pausedBySleep = false
             disarmShakeWindow()
         }
+        pauseAfterPreparation = false
         player.resume()
-        publish(state.copy(phase = NarrationPhase.PLAYING, message = null))
+        val phase = if (preparation != null) NarrationPhase.PREPARING else NarrationPhase.PLAYING
+        publish(state.copy(phase = phase, message = null))
         updateSession()
     }
 
     private fun skip(direction: Int) {
+        if (preparation != null) return
         val currentSource = source ?: return
         val activeSettings = settings ?: return
         val current = player.currentIndex ?: lastIndex
@@ -513,7 +644,7 @@ class NarrationService : Service(), NarrationPlayer.Listener {
         handler.removeCallbacks(idleStop)
         requestFocus()
         lastIndex = target
-        player.play(currentSource, target, activeSettings, stopAtChapterEnd = state.sleepAtChapterEnd, pronunciations = pronunciations)
+        playPrepared(currentSource, target, activeSettings)
         publish(state.copy(phase = NarrationPhase.PREPARING))
         updateSession()
     }
@@ -523,6 +654,7 @@ class NarrationService : Service(), NarrationPlayer.Listener {
      * and its pause estimate how long it plays at the current speed.
      */
     private fun seekBy(seconds: Float) {
+        if (!seconds.isFinite() || seconds == 0f || preparation != null) return
         val currentSource = source ?: return
         val activeSettings = settings ?: return
         val current = player.currentIndex ?: lastIndex
@@ -548,7 +680,7 @@ class NarrationService : Service(), NarrationPlayer.Listener {
         handler.removeCallbacks(idleStop)
         requestFocus()
         lastIndex = target
-        player.play(currentSource, target, activeSettings, stopAtChapterEnd = state.sleepAtChapterEnd, pronunciations = pronunciations)
+        playPrepared(currentSource, target, activeSettings)
         publish(state.copy(phase = NarrationPhase.PREPARING))
         updateSession()
     }
@@ -594,35 +726,20 @@ class NarrationService : Service(), NarrationPlayer.Listener {
     }
 
     private fun restartWithNewSettings() {
-        val loaded = SpeechSettings.load(this)
-        book?.let { pronunciations = PronunciationStore.load(this, it.id) }
-        var currentSource = source
-        if (currentSource == null || !player.isActive) {
-            settings = loaded
-            return
-        }
-        settings = loaded
-        val wasPaused = player.isPaused
-        var index = player.currentIndex ?: lastIndex
         val target = book
-        val cast = target?.let { castFor(it, loaded) } ?: Cast.EMPTY
-        if (target != null && (currentSource.splitDialogue != loaded.splitsDialogue || currentSource.cast.choices != cast.choices)) {
-            // Dialogue voices were switched on or off, or a character's gender was changed: cut
-            // the text again, keeping the place.
-            val here = currentSource.get(index)
-            val chapter = here?.chapter ?: state.chapterIndex ?: 0
-            val rebuilt = BookSegmentSource(target.chapters, chapter, splitDialogue = loaded.splitsDialogue, cast = cast)
-            prepareGrowth(rebuilt, target)
-            index = if (here == null) 0 else rebuilt.indexOf(here.chapter, here.paragraph, here.start)
-            source = rebuilt
-            currentSource = rebuilt
-        }
-        player.play(currentSource, index, loaded, stopAtChapterEnd = state.sleepAtChapterEnd, pronunciations = pronunciations)
-        if (wasPaused) {
-            player.pause()
-        } else {
-            publish(state.copy(phase = NarrationPhase.PREPARING))
-        }
+        val request = preparingRequest?.let { pending ->
+            if (target != null && pending.book != null) {
+                NarrationController.PlayRequest(target, pending.chapter, pending.paragraph, pending.offset)
+            } else pending
+        } ?: target?.let {
+            NarrationController.PlayRequest(it, state.chapterIndex ?: 0, state.paragraphIndex ?: 0, state.textOffset)
+        } ?: return
+        if (!state.active || !ensureForeground()) return
+        val wasPaused = state.phase == NarrationPhase.PAUSED || pauseAfterPreparation
+        val index = player.currentIndex ?: lastIndex
+        player.stop()
+        publish(state.copy(phase = NarrationPhase.PREPARING))
+        preparePlayback(request, source, index, keepPaused = wasPaused)
     }
 
     private fun setSleep(minutes: Int) {
@@ -664,16 +781,17 @@ class NarrationService : Service(), NarrationPlayer.Listener {
     }
 
     private fun finish(save: Boolean, error: String? = null, completed: Boolean = false) {
+        cancelPreparation()
         handler.removeCallbacks(idleStop)
         cancelSleep(publishState = false)
-        if (save) saveNow(completed)
+        if (save && (state.segmentText != null || completed)) saveNow(completed)
         player.stop()
         abandonFocus()
         unregisterNoisy()
         publish(
             state.copy(
                 phase = if (error != null) NarrationPhase.ERROR else NarrationPhase.IDLE,
-                message = error,
+                message = error ?: state.message.takeIf { completed },
                 sleepEndsAt = null,
                 sleepAtChapterEnd = false,
             )
@@ -705,6 +823,9 @@ class NarrationService : Service(), NarrationPlayer.Listener {
                     wordOffset = -1,
                     wordLength = 0,
                     language = segment.language,
+                    speakerName = segment.speakerName,
+                    tone = segment.tone,
+                    segmentText = segment.text,
                 )
             )
             if (shownChapter != segment.chapter) {
@@ -722,7 +843,9 @@ class NarrationService : Service(), NarrationPlayer.Listener {
     /** A web book's narration waits at its end for the next chapter, which is fetched when needed. */
     private fun prepareGrowth(bookSource: BookSegmentSource, target: Book) {
         bookSource.growing = target.chapters.lastOrNull()?.nextUrl != null && autoLoadsChapters()
-        bookSource.onExhausted = { handler.post { book?.let { prefetchNextWebChapter(it, force = true) } } }
+        bookSource.onExhausted = {
+            handler.post { if (source === bookSource) book?.let { prefetchNextWebChapter(it, force = true) } }
+        }
     }
 
     /**
@@ -754,7 +877,7 @@ class NarrationService : Service(), NarrationPlayer.Listener {
                         if (stored != null && current?.id == target.id && stored.chapters.size > current.chapters.size) {
                             val added = stored.chapters.drop(current.chapters.size)
                             book = current.copy(chapters = stored.chapters)
-                            if (source === growingSource) added.forEach(growingSource::append)
+                            source?.let { active -> added.forEach(active::append) }
                             NarrationController.bookUpdated(target.id)
                             more = stored.chapters.last().nextUrl != null
                         }
@@ -762,17 +885,7 @@ class NarrationService : Service(), NarrationPlayer.Listener {
                     is ImportResult.Failure -> {
                         Log.w(TAG, "Next web chapter failed: ${result.error.reason}")
                         if (book?.id == target.id) {
-                            // The player runs out anyway: growing ends here, so the synthesis loop
-                            // dries up and onCompleted ends the narration with its own IDLE publish,
-                            // wiping this hint. The failure stays in the log; restarting narration
-                            // retries the chapter.
-                            publish(
-                                state.copy(
-                                    message = "Не удалось загрузить следующую главу: ${result.error.hint}",
-                                    phase = NarrationPhase.PREPARING,
-                                ),
-                            )
-                            updateSession()
+                            publish(state.copy(message = "Не удалось загрузить следующую главу: ${result.error.hint}"))
                         }
                     }
                     is ImportResult.StructuralEmpty -> Unit
@@ -781,7 +894,13 @@ class NarrationService : Service(), NarrationPlayer.Listener {
                 // Even a crash in toBookChapter or the library must not block later prefetches.
                 fetchingChapter = false
                 growingSource.growing = more && autoLoadsChapters()
-                growingSource.onExhausted = { handler.post { book?.let { prefetchNextWebChapter(it, force = true) } } }
+                val current = book
+                if (current?.id == target.id && source !== growingSource) {
+                    source?.growing = growingSource.growing
+                }
+                if (growingSource.growing && current?.id == target.id) {
+                    source?.let { prepareGrowth(it, current) }
+                }
             }
         }
     }
@@ -843,8 +962,8 @@ class NarrationService : Service(), NarrationPlayer.Listener {
     private fun saveNow(completed: Boolean = false) {
         val target = book ?: return
         val chapterIndex = state.chapterIndex ?: return
-        val chapter = target.chapters.getOrNull(chapterIndex) ?: return
         lastSavedAt = SystemClock.elapsedRealtime()
+        val chapter = target.chapters.getOrNull(chapterIndex) ?: return
         val progress = when {
             completed -> 1f
             (state.paragraphIndex ?: 0) < 0 -> 0f
@@ -976,7 +1095,7 @@ class NarrationService : Service(), NarrationPlayer.Listener {
             else -> state.bookTitle ?: "Читает нейроголос"
         }
         val builder = Notification.Builder(this, CHANNEL_ID)
-        coverFor(book)?.let(builder::setLargeIcon)
+        artwork?.takeIf { it.first == book?.id }?.second?.let(builder::setLargeIcon)
         return builder
             .setSmallIcon(R.drawable.ic_stat_narration)
             .setContentTitle(state.chapterTitle?.takeIf { it.isNotBlank() } ?: state.bookTitle ?: "PupsChitalka")
@@ -1030,6 +1149,8 @@ class NarrationService : Service(), NarrationPlayer.Listener {
         const val ACTION_SLEEP = "com.ozvuchka.app.action.NARRATION_SLEEP"
         const val ACTION_SETTINGS = "com.ozvuchka.app.action.NARRATION_SETTINGS"
         const val ACTION_REWIND = "com.ozvuchka.app.action.NARRATION_REWIND"
+        const val ACTION_FORWARD = "com.ozvuchka.app.action.NARRATION_FORWARD"
+        const val EXTRA_SECONDS = "com.ozvuchka.app.extra.SECONDS"
         const val EXTRA_MINUTES = "com.ozvuchka.app.extra.MINUTES"
         private const val CHANNEL_ID = "ozvuchka_narration"
         private const val NOTIFICATION_ID = 1042

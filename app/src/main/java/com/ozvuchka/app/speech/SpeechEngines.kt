@@ -87,7 +87,7 @@ internal fun voiceParams(
 internal class SynthesisHub private constructor(context: Context) {
     private val app = context.applicationContext
     private val models = HashMap<SpeechModel, Loaded>()
-    @Volatile private var vosk: VoskTts? = null
+    private var vosk: LoadedVosk? = null
     private val systemClients = ConcurrentHashMap<String, SystemTtsClient>()
     private val modelLock = Any()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -151,8 +151,8 @@ internal class SynthesisHub private constructor(context: Context) {
             VoiceEngine.KOKORO_RU -> {
                 val (model, sid) = kokoroRuVoice(voice.speaker, settings)
                     ?: throw VoiceUnavailableException("Голос Kokoro RU не загружен")
-                // The words carry StressStyle.DICTIONARY_ACUTE marks; espeak-ng reads them.
-                val spoken = SpeechNormalizer.normalize(text, "ru")
+                val stressed = RussianHomographStress.applyStyled(text, StressStyle.DICTIONARY_ACUTE)
+                val spoken = SpeechNormalizer.normalize(stressed, "ru")
                 if (spoken.isBlank()) return SynthesizedAudio(FloatArray(0), KokoroRu.SAMPLE_RATE)
                 val config = GenerationConfig(
                     sid = sid,
@@ -162,15 +162,23 @@ internal class SynthesisHub private constructor(context: Context) {
                 generate(model, spoken, config, speedUp = params.speedUp)
             }
             VoiceEngine.VOSK -> {
-                val tts = voskTts() ?: throw VoiceUnavailableException("Голос Vosk не загружен")
-                // «+» before a vowel is the reader's own stress (StressStyle.MARKED) and passes through.
-                val spoken = SpeechNormalizer.normalize(text, "ru")
-                if (spoken.isBlank()) return SynthesizedAudio(FloatArray(0), tts.sampleRate)
-                val noise = params.noise ?: VoskNoise.CALM
-                val samples = synchronized(tts) {
-                    tts.synthesize(spoken, voice.speaker, params.speed, noise.level, noise.durationLevel)
+                val loaded = synchronized(modelLock) { loadVosk()?.also { it.users++ } }
+                    ?: throw VoiceUnavailableException("Голос Vosk не загружен")
+                try {
+                    val tts = loaded.tts
+                    val spoken = SpeechNormalizer.normalize(text, "ru")
+                    if (spoken.isBlank()) return SynthesizedAudio(FloatArray(0), tts.sampleRate)
+                    val noise = params.noise ?: VoskNoise.CALM
+                    val samples = synchronized(tts) {
+                        tts.synthesize(spoken, voice.speaker, params.speed, noise.level, noise.durationLevel)
+                    }
+                    SynthesizedAudio(samples, tts.sampleRate, speedUp = params.speedUp)
+                } finally {
+                    synchronized(modelLock) {
+                        loaded.users--
+                        if (loaded.users == 0 && loaded.retired) loaded.tts.close()
+                    }
                 }
-                SynthesizedAudio(samples, tts.sampleRate, speedUp = params.speedUp)
             }
             VoiceEngine.SYSTEM -> {
                 val client = systemClients.getOrPut(voice.enginePackage) { SystemTtsClient(app, voice.enginePackage) }
@@ -187,7 +195,7 @@ internal class SynthesisHub private constructor(context: Context) {
                     VoiceEngine.SUPERTONIC -> supertonicModel(settings)?.let { load(it) }
                     VoiceEngine.KOKORO -> kokoroModel(settings)?.let { load(it) }
                     VoiceEngine.KOKORO_RU -> kokoroRuVoice(voice.speaker, settings)?.let { (model, _) -> load(model) }
-                    VoiceEngine.VOSK -> voskTts()
+                    VoiceEngine.VOSK -> synchronized(modelLock) { loadVosk() }
                     VoiceEngine.SYSTEM -> if (SystemVoices.isEngineInstalled(app, voice.enginePackage)) {
                         systemClients.getOrPut(voice.enginePackage) { SystemTtsClient(app, voice.enginePackage) }
                     }
@@ -255,14 +263,14 @@ internal class SynthesisHub private constructor(context: Context) {
      * Vosk stays loaded between chapters: its two graphs hold about a gigabyte, and loading them costs
      * seconds (minutes for a model installed before model-fast.onnx, see VoskTts.createAcoustic).
      */
-    private fun voskTts(): VoskTts? {
+    /** Called with modelLock held, including when warm-up has no synthesis user. */
+    private fun loadVosk(): LoadedVosk? {
         vosk?.let { return it }
         if (!SpeechModels.isInstalled(app, SpeechModel.VOSK)) return null
-        return synchronized(modelLock) {
-            vosk ?: VoskTts(SpeechModels.directory(app, SpeechModel.VOSK), threads) { word ->
-                RussianStressLexicon.find(app, word)
-            }.also { vosk = it }
+        val tts = VoskTts(SpeechModels.directory(app, SpeechModel.VOSK), threads) { word ->
+            RussianStressLexicon.find(app, word)
         }
+        return LoadedVosk(tts).also { vosk = it }
     }
 
     private fun generate(model: SpeechModel, text: String, config: GenerationConfig, speedUp: Float): SynthesizedAudio {
@@ -373,15 +381,31 @@ internal class SynthesisHub private constructor(context: Context) {
         systemClients.remove(enginePackage)?.shutdown()
     }
 
+    fun invalidateModel(model: SpeechModel) {
+        synchronized(modelLock) {
+            if (model == SpeechModel.VOSK) retireVosk() else models.remove(model)?.let(::retire)
+        }
+    }
+
+    private fun retireVosk() {
+        val loaded = vosk ?: return
+        vosk = null
+        if (loaded.users > 0) loaded.retired = true else loaded.tts.close()
+    }
+
     private fun releaseAll() {
         synchronized(modelLock) {
             models.values.forEach { retire(it) }
             models.clear()
-            vosk?.let { tts -> synchronized(tts) { tts.close() } }
-            vosk = null
+            retireVosk()
         }
         systemClients.values.forEach { it.shutdown() }
         systemClients.clear()
+    }
+
+    private class LoadedVosk(val tts: VoskTts) {
+        var users = 0
+        var retired = false
     }
 
     /** A loaded checkpoint and the number of lines reading it right now. */
@@ -392,7 +416,7 @@ internal class SynthesisHub private constructor(context: Context) {
 
     companion object {
         private const val IDLE_RELEASE_MS = 5 * 60_000L
-        private const val NOT_SHERPA = "Vosk runs on ONNX Runtime directly, see voskTts()"
+        private const val NOT_SHERPA = "Vosk runs on ONNX Runtime directly, see loadVosk()"
         @Volatile private var instance: SynthesisHub? = null
 
         fun shared(context: Context): SynthesisHub =
