@@ -66,7 +66,10 @@ class LibraryStore(context: Context) {
     private fun persist(book: Book) {
         val file = fileFor(book.id)
         writeJson(AtomicFile(file), encode(book))
-        reconcile(IndexedBook(book.toMeta(), book.chapters.map(Chapter::title), file.lastModified()))
+        // The book JSON is authoritative; index update is best-effort and auto-rebuilds on next read.
+        runCatching {
+            reconcile(IndexedBook(book.toMeta(), book.chapters.map(Chapter::title), file.lastModified()))
+        }
     }
 
     @Synchronized

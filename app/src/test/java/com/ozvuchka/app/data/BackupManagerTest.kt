@@ -109,4 +109,22 @@ class BackupManagerTest {
         val bytes = zip(manifest, "extra/one" to large, "extra/two" to large)
         assertThrows(IllegalArgumentException::class.java) { BackupManager.importBackup(context, bytes.inputStream()) }
     }
+
+    @Test
+    fun backupRejectsWrongTypeTagForKnownReaderPreferenceWithoutMutatingPrefs() {
+        val prefs = context.getSharedPreferences("reader", Context.MODE_PRIVATE)
+        prefs.edit().putFloat("fontSizeSp", 20f).commit()
+        val bytes = ByteArrayOutputStream().apply {
+            ZipOutputStream(this).use { zip ->
+                zip.putNextEntry(ZipEntry("manifest.json"))
+                zip.write("""{"version":1}""".toByteArray())
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("prefs/reader.json"))
+                zip.write("""{"fontSizeSp":{"t":"S","v":"not-a-float"}}""".toByteArray())
+                zip.closeEntry()
+            }
+        }.toByteArray()
+        assertThrows(IllegalArgumentException::class.java) { BackupManager.importBackup(context, bytes.inputStream()) }
+        org.junit.Assert.assertEquals(20f, prefs.getFloat("fontSizeSp", 0f), 0.001f)
+    }
 }

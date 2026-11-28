@@ -1,5 +1,6 @@
 package com.ozvuchka.app.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -15,6 +16,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
@@ -31,12 +33,14 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -60,7 +64,10 @@ import com.ozvuchka.app.data.AnnotationKind
 import com.ozvuchka.app.data.SearchHit
 import com.ozvuchka.app.speech.CastMember
 import com.ozvuchka.app.speech.PronunciationDictionary
+import com.ozvuchka.app.speech.RoleVoice
 import com.ozvuchka.app.speech.SpeechRole
+import com.ozvuchka.app.speech.VoiceCatalog
+import com.ozvuchka.app.speech.VoiceChoice
 import com.ozvuchka.app.speech.memberFor
 import com.ozvuchka.app.speech.splitForSpeech
 import kotlinx.coroutines.delay
@@ -117,8 +124,8 @@ internal fun WordActionsSheet(
     onDismiss: () -> Unit,
 ) {
     val chapter = state.chapterIndex
-    val character = remember(target, state.characters) {
-        if (state.voicesByGender) state.characters?.memberFor(target.word, target.sentence) else null
+    val character = remember(target, state.characters, state.voicesByGender, state.voicesAutoCast) {
+        if (state.voicesByGender || state.voicesAutoCast) state.characters?.memberFor(target.word, target.sentence) else null
     }
     val inSentence = { annotation: Annotation ->
         annotation.chapter == chapter && annotation.paragraph == target.paragraph &&
@@ -152,7 +159,8 @@ internal fun WordActionsSheet(
                 }
             }
             if (character != null) {
-                ActionRow(Icons.Filled.Face, "Голос персонажа «${character.name}»: ${genderTitle(character.gender)}") {
+                val badge = character.voice?.let { voiceDisplayName(it, state.availableRoleVoices) } ?: genderTitle(character.gender)
+                ActionRow(Icons.Filled.Face, "Голос персонажа «${character.name}»: $badge") {
                     onDismiss()
                     onCharacter(character)
                 }
@@ -242,8 +250,7 @@ private fun ActionRow(icon: ImageVector, title: String, onClick: () -> Unit) {
 }
 
 /**
- * Pick the stressed vowel with a tap, or write how to read the word («Джон», «Гер-ми-она»). RuVoice and
- * system engines take the stress; Supertonic and Kokoro only the written form.
+ * Pick the stressed vowel with a tap, or write how to read the word («Джон», «Гер-ми-о+на»).
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -301,8 +308,7 @@ internal fun PronunciationDialog(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Text(
-                    "Ударение понимают RuVoice и системные голоса; встроенные модели читают написанное. " +
-                        "«+» перед гласной ставит ударение.",
+                    "Ударение («+» перед гласной) понимают RuVoice, Vosk, Kokoro RU и системные голоса; Supertonic читает написанное.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -418,7 +424,7 @@ internal fun PronunciationListSheet(actions: ReaderActions, onDismiss: () -> Uni
 
 /**
  * The book's characters and the voice of their lines. The gender comes from the text («сказала
- * Вэнь Цин», «Лань Чжань кивнул»); a wrong one is fixed with a tap and holds for the whole book.
+ * Вэнь Цин», «Лань Чжань кивнул»); both gender and a personal voice can be overridden per book.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -426,32 +432,43 @@ internal fun CastSheet(state: ReaderUiState, actions: ReaderActions, onPick: (Ca
     LaunchedEffect(Unit) { actions.loadCharacters() }
     val characters = state.characters
     var showUnclear by remember { mutableStateOf(false) }
+    val dialogueActive = state.voicesByGender || state.voicesAutoCast
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         LazyColumn(
             modifier = Modifier.fillMaxWidth(),
             contentPadding = PaddingValues(start = 24.dp, end = 24.dp, bottom = 32.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             item {
                 Text("Персонажи", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(4.dp))
                 Text(
-                    "Кто мужчина, а кто женщина, понятно из текста: «сказала Вэнь Цин», «Лань Чжань кивнул». " +
-                        "Если голос перепутан, нажмите на имя и выберите сами — выбор действует во всей книге.",
+                    "Кто мужчина, а кто женщина, определяется из текста. Нажмите на имя, чтобы поправить пол " +
+                        "или закрепить за героем отдельный голос на всю книгу.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                if (!state.voicesByGender) {
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        "Сейчас реплики не делятся на мужские и женские. Включите «Голоса персонажей → По ролям» в настройках озвучки.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                    TextButton(onClick = {
-                        onDismiss()
-                        actions.openVoices()
-                    }) { Text("Голоса и озвучка") }
+                if (!dialogueActive) {
+                    Spacer(Modifier.height(10.dp))
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    ) {
+                        Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                            Text(
+                                "Сейчас реплики не делятся по персонажам. Включите «По ролям» или «Автокастинг» в настройках озвучки.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            )
+                            TextButton(onClick = {
+                                onDismiss()
+                                actions.openVoices()
+                            }) { Text("Голоса и озвучка") }
+                        }
+                    }
                 }
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(6.dp))
             }
             when {
                 characters == null -> item {
@@ -465,18 +482,22 @@ internal fun CastSheet(state: ReaderUiState, actions: ReaderActions, onPick: (Ca
                     Text("Имён пока не нашлось.", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(vertical = 16.dp))
                 }
                 else -> {
-                    val known = characters.filter { it.gender != null }
-                    // Frequent capitalised words whose gender the text never shows: names in the
-                    // present tense, but also places and titles.
-                    val unclear = characters.filter { it.gender == null && it.mentions >= 5 }
-                    items(known, key = { it.name }) { member -> CastRow(member) { onPick(member) } }
+                    val known = characters.filter { it.gender != null || it.voice != null }
+                    val unclear = characters.filter { it.gender == null && it.voice == null && it.mentions >= 5 }
+                    items(known, key = { it.name }) { member ->
+                        CastRow(member, state.availableRoleVoices) { onPick(member) }
+                    }
                     if (unclear.isNotEmpty()) {
                         item {
                             TextButton(onClick = { showUnclear = !showUnclear }) {
                                 Text(if (showUnclear) "Скрыть имена без пола" else "Ещё имена, пол не ясен: ${unclear.size}")
                             }
                         }
-                        if (showUnclear) items(unclear, key = { "?" + it.name }) { member -> CastRow(member) { onPick(member) } }
+                        if (showUnclear) {
+                            items(unclear, key = { "?" + it.name }) { member ->
+                                CastRow(member, state.availableRoleVoices) { onPick(member) }
+                            }
+                        }
                     }
                 }
             }
@@ -485,18 +506,31 @@ internal fun CastSheet(state: ReaderUiState, actions: ReaderActions, onPick: (Ca
 }
 
 @Composable
-private fun CastRow(member: CastMember, onClick: () -> Unit) {
+private fun CastRow(member: CastMember, availableVoices: List<RoleVoice>, onClick: () -> Unit) {
     Row(
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 10.dp),
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(Modifier.weight(1f)) {
-            Text(member.name, style = MaterialTheme.typography.bodyLarge)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(member.name, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
             Text(
                 "Упоминаний: ${member.mentions}",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            member.voice?.let { voice ->
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                ) {
+                    Text(
+                        voiceDisplayName(voice, availableVoices),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                    )
+                }
+            }
         }
         Text(
             genderTitle(member.gender) + if (member.chosen) " · ваш выбор" else "",
@@ -506,16 +540,27 @@ private fun CastRow(member: CastMember, onClick: () -> Unit) {
     }
 }
 
+private fun voiceDisplayName(choice: VoiceChoice, availableVoices: List<RoleVoice>): String =
+    availableVoices.firstOrNull { it.choice == choice }?.title
+        ?: VoiceCatalog.presetTitle(choice)
+        ?: choice.voiceName.ifBlank { choice.encode() }
+
 internal fun genderTitle(gender: SpeechRole?): String = when (gender) {
     SpeechRole.MALE -> "мужской"
     SpeechRole.FEMALE -> "женский"
     else -> "пол не ясен"
 }
 
-/** A man's voice, a woman's, or back to what the text says. */
+/** Sets a character's gender and optional personal voice override from the narrator's engine. */
 @Composable
-internal fun CharacterVoiceDialog(member: CastMember, actions: ReaderActions, onDismiss: () -> Unit) {
-    fun choose(gender: SpeechRole?) {
+internal fun CharacterVoiceDialog(
+    member: CastMember,
+    actions: ReaderActions,
+    availableVoices: List<RoleVoice> = emptyList(),
+    language: String = "ru",
+    onDismiss: () -> Unit,
+) {
+    fun chooseGender(gender: SpeechRole?) {
         actions.setCharacterGender(member.name, gender)
         onDismiss()
     }
@@ -523,20 +568,92 @@ internal fun CharacterVoiceDialog(member: CastMember, actions: ReaderActions, on
         onDismissRequest = onDismiss,
         title = { Text(member.name) },
         text = {
-            Column {
-                Text("Каким голосом читать реплики этого персонажа?", style = MaterialTheme.typography.bodyMedium)
-                Spacer(Modifier.height(8.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Пол персонажа", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 listOf(SpeechRole.MALE to "Мужским", SpeechRole.FEMALE to "Женским").forEach { (gender, title) ->
                     Row(
-                        modifier = Modifier.fillMaxWidth().clickable { choose(gender) }.padding(vertical = 2.dp),
+                        modifier = Modifier.fillMaxWidth().clickable { chooseGender(gender) }.padding(vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        RadioButton(selected = member.gender == gender, onClick = { choose(gender) })
+                        RadioButton(selected = member.gender == gender, onClick = { chooseGender(gender) })
                         Text(title, style = MaterialTheme.typography.bodyLarge)
                     }
                 }
                 if (member.chosen) {
-                    TextButton(onClick = { choose(null) }) { Text("Как подсказывает текст") }
+                    TextButton(onClick = { chooseGender(null) }) { Text("Как подсказывает текст") }
+                }
+                if (availableVoices.isNotEmpty()) {
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                    Text("Личный голос", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    val matching = remember(availableVoices, member.gender) {
+                        val gender = member.gender
+                        if (gender == null) availableVoices
+                        else availableVoices.sortedByDescending { it.gender == gender }
+                    }
+                    LazyColumn(modifier = Modifier.height(210.dp)) {
+                        item(key = "auto-voice") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        actions.setCharacterVoice(member.name, null)
+                                        onDismiss()
+                                    }
+                                    .padding(vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                RadioButton(
+                                    selected = member.voice == null,
+                                    onClick = {
+                                        actions.setCharacterVoice(member.name, null)
+                                        onDismiss()
+                                    },
+                                )
+                                Text("Автоматически (по роли)", style = MaterialTheme.typography.bodyMedium)
+                            }
+                        }
+                        items(matching, key = { it.choice.encode() }) { option ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        actions.setCharacterVoice(member.name, option.choice)
+                                        onDismiss()
+                                    }
+                                    .padding(vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                RadioButton(
+                                    selected = member.voice == option.choice,
+                                    onClick = {
+                                        actions.setCharacterVoice(member.name, option.choice)
+                                        onDismiss()
+                                    },
+                                )
+                                Column(Modifier.weight(1f)) {
+                                    Text(option.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    option.gender?.let { role ->
+                                        Text(
+                                            genderTitle(role),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                                IconButton(
+                                    onClick = { actions.previewVoice(language, option.choice) },
+                                    modifier = Modifier.size(36.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Filled.PlayArrow,
+                                        contentDescription = "Прослушать ${option.title}",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         },
@@ -567,6 +684,7 @@ internal fun SearchSheet(state: ReaderUiState, actions: ReaderActions, onDismiss
                 onValueChange = { query = it },
                 placeholder = { Text("Поиск по книге") },
                 singleLine = true,
+                shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.fillMaxWidth(),
             )
             Row(Modifier.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {

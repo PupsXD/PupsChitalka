@@ -436,9 +436,15 @@ internal class NarrationPlayer(
 
         private fun render(index: Int, segment: SpeechSegment): Rendered? {
             val castVoices = if (segment.language == "en") englishCharacterVoices else characterVoices
+            val narrator = narratorFor(settings, segment.language, SpeechRole.NARRATOR)
             var voice = narratorFor(settings, segment.language, segment.role, segment.speakerKey, castVoices)
-            if (voice.engine.isKokoro && !hub.isAvailable(voice, settings)) voice = fallbackVoice(voice) ?: voice
-            if (voice in brokenVoices) voice = fallbackVoice(voice) ?: voice
+            if (!hub.isAvailable(voice, settings)) {
+                voice = narrator.takeIf { it != voice && hub.isAvailable(it, settings) } ?: fallbackVoice(voice) ?: voice
+            }
+            if (voice in brokenVoices) {
+                voice = narrator.takeIf { it != voice && it !in brokenVoices && hub.isAvailable(it, settings) }
+                    ?: fallbackVoice(voice) ?: voice
+            }
             // The reader's pronunciations go in the form each engine understands.
             var rewrite = pronunciations.apply(segment.text, stressStyleFor(voice))
             val prosody = settings.prosodyFor(segment)
@@ -446,10 +452,16 @@ internal class NarrationPlayer(
                 hub.synthesize(voice, rewrite.text, segment.language, settings, prosody, segment.role, segment.tone)
             } catch (error: Exception) {
                 if (cancelled) return null
-                val fallback = fallbackVoice(voice) ?: throw error
+                val fallback = narrator.takeIf { it != voice && it !in brokenVoices && hub.isAvailable(it, settings) }
+                    ?: fallbackVoice(voice) ?: throw error
                 Log.w(TAG, "Voice ${voice.encode()} failed, using ${fallback.encode()}", error)
                 brokenVoices += voice
-                listener.onVoiceFallback(id, "${error.message ?: "Голос недоступен"}. Читает встроенный голос.")
+                val noticeText = if (fallback == narrator) {
+                    "${error.message ?: "Голос персонажа недоступен"}. Читает голос рассказчика."
+                } else {
+                    "${error.message ?: "Голос недоступен"}. Читает встроенный голос."
+                }
+                listener.onVoiceFallback(id, noticeText)
                 voice = fallback
                 rewrite = pronunciations.apply(segment.text, stressStyleFor(fallback))
                 hub.synthesize(fallback, rewrite.text, segment.language, settings, prosody, segment.role, segment.tone)

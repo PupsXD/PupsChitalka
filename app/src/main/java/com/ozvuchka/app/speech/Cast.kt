@@ -444,6 +444,7 @@ object CastStore {
     }
 
     /** Sets the gender of [name] in the book; null goes back to what the text suggests. */
+    @Synchronized
     fun choose(context: Context, bookId: String, name: String, gender: SpeechRole?) {
         val current = choices(context, bookId).toMutableMap()
         val key = Cast.normalize(name)

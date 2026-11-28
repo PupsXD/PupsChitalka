@@ -7,14 +7,19 @@ import kotlinx.coroutines.delay
 import org.jsoup.HttpStatusException
 import org.jsoup.Jsoup
 
-/** Cookies belong to one import. A redirect never forwards them to a different host. */
+/** Cookies belong to one import and are scoped strictly by exact host so sibling subdomains stay isolated. */
 internal class CookieJar {
     private val byHost = ConcurrentHashMap<String, ConcurrentHashMap<String, String>>()
 
-    fun forUrl(url: String): Map<String, String> = byHost[java.net.URI(url).host].orEmpty()
+    private fun keyFor(url: String): String? =
+        runCatching { java.net.URI(url).host }.getOrNull()?.takeIf { it.isNotBlank() }?.lowercase(java.util.Locale.ROOT)
+
+    fun forUrl(url: String): Map<String, String> = keyFor(url)?.let { byHost[it] }.orEmpty()
 
     fun remember(url: String, values: Map<String, String>) {
-        if (values.isNotEmpty()) byHost.getOrPut(java.net.URI(url).host) { ConcurrentHashMap() }.putAll(values)
+        if (values.isEmpty()) return
+        val key = keyFor(url) ?: return
+        byHost.getOrPut(key) { ConcurrentHashMap() }.putAll(values)
     }
 }
 
@@ -108,7 +113,7 @@ internal object WebFetch {
                         .referrer(originOf(target))
                         .cookies(cookies.forUrl(target))
                         .timeout(timeout)
-                        .maxBodySize(maxBodyBytes)
+                        .maxBodySize(if (maxBodyBytes < Int.MAX_VALUE) maxBodyBytes + 1 else maxBodyBytes)
                         .followRedirects(false)
                         .ignoreContentType(true)
                         // Error answers arrive as responses, so a challenge page can be read.
@@ -120,6 +125,9 @@ internal object WebFetch {
                 val response = when (redirected) {
                     is RedirectResult.Complete -> redirected.value
                     is RedirectResult.Rejected -> return FetchResult.Failed(redirected.error)
+                }
+                if (response.bodyAsBytes().size > maxBodyBytes) {
+                    return FetchResult.Failed(ImportError.of(ImportReason.TOO_LARGE))
                 }
                 val finalUrl = canonicalWebUrl(response.url().toString())
                     ?: return FetchResult.Failed(ImportError.of(ImportReason.BAD_URL))

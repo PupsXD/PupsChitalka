@@ -570,7 +570,7 @@ class NarrationService : Service(), NarrationPlayer.Listener {
         val installedModels by lazy { SpeechModel.entries.filter { SpeechModels.isInstalled(this, it) }.toSet() }
         fun assign(language: String): Map<String, VoiceChoice> {
             val dialogue = settings.dialogueFor(language)
-            if (dialogue.mode != DialogueMode.AUTO_CAST) return cast.voiceChoices
+            if (dialogue.mode == DialogueMode.OFF) return emptyMap()
             var narrator = narratorFor(settings, language, SpeechRole.NARRATOR)
             val system = if (narrator.engine == VoiceEngine.SYSTEM) {
                 systemPools.getOrPut(narrator.enginePackage) {
@@ -580,7 +580,16 @@ class NarrationService : Service(), NarrationPlayer.Listener {
             if (narrator.engine == VoiceEngine.SYSTEM && narrator.voiceName.isEmpty()) {
                 system.firstOrNull { it.isDefault }?.let { narrator = narrator.copy(voiceName = it.name) }
             }
-            return cast.assignVoices(narrator, VoiceCatalog.roleVoicesFor(narrator, installedModels, system))
+            val pool = VoiceCatalog.roleVoicesFor(narrator, installedModels, system)
+            val allowed = pool.mapTo(HashSet()) { it.choice }
+            val validPins = cast.voiceChoices.filterValues { pin ->
+                pin.engine == narrator.engine &&
+                    pin.speaks(language) &&
+                    (allowed.isEmpty() || pin in allowed) &&
+                    hub.isAvailable(pin, settings)
+            }
+            if (dialogue.mode != DialogueMode.AUTO_CAST) return validPins
+            return cast.withVoiceChoices(validPins).assignVoices(narrator, pool)
         }
         return CharacterVoices(assign("ru"), assign("en"))
     }
@@ -676,12 +685,19 @@ class NarrationService : Service(), NarrationPlayer.Listener {
                 target++
             }
         }
+        if (target == current && seconds > 0 && currentSource.get(current + 1) != null) {
+            target = current + 1
+        }
         if (target == current && seconds > 0) return
+        val wasPaused = state.phase == NarrationPhase.PAUSED
         handler.removeCallbacks(idleStop)
-        requestFocus()
+        val startPaused = wasPaused || !requestFocus()
+        if (!wasPaused && startPaused) {
+            publish(state.copy(phase = NarrationPhase.PAUSED, message = "Звук занят другим приложением или звонком"))
+        }
         lastIndex = target
-        playPrepared(currentSource, target, activeSettings)
-        publish(state.copy(phase = NarrationPhase.PREPARING))
+        playPrepared(currentSource, target, activeSettings, paused = startPaused)
+        publish(state.copy(phase = if (startPaused) NarrationPhase.PAUSED else NarrationPhase.PREPARING))
         updateSession()
     }
 

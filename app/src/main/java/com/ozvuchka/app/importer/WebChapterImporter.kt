@@ -36,6 +36,8 @@ fun WebChapter.toBookChapter(): Chapter {
  * the outcome is an [ImportResult], whose failures carry a typed [ImportError].
  */
 object WebChapterImporter {
+    private const val MAX_BROWSER_HTML_CHARS = 4_000_000
+
     /** Forgets the cookies; every import session starts and ends without borrowed ones. */
     fun clearWebSession() = WebFetch.clearSession()
 
@@ -69,6 +71,9 @@ object WebChapterImporter {
     /** Extract a chapter from the current document of the in-app browser. */
     fun extractFromHtml(html: String, sourceUrl: String): ImportResult {
         classifyUrl(sourceUrl)?.let { return ImportResult.Failure(it) }
+        if (html.length > MAX_BROWSER_HTML_CHARS) {
+            return ImportResult.Failure(ImportError.of(ImportReason.TOO_LARGE))
+        }
         val canonical = canonicalWebUrl(sourceUrl)!!
         val document = Jsoup.parse(html, canonical)
         if (isAntibotPage(document)) {

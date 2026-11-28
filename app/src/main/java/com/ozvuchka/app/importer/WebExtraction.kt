@@ -443,8 +443,25 @@ internal fun isAntibotPage(document: Document): Boolean {
     val text = document.body()?.text().orEmpty()
     if (text.length > 1_500) return false
     val lower = title + "\n" + text.lowercase(Locale.ROOT)
-    val html = document.outerHtml().take(65_536).lowercase(Locale.ROOT)
-    return antibotMarkers.any { it in lower || it in html }
+    if (antibotMarkers.any { it in lower }) return true
+    if (document.selectFirst("div.cf-turnstile, form#challenge-form, iframe[src*=turnstile], iframe[src*=challenge]") != null) {
+        return true
+    }
+    val headAndScripts = buildString {
+        document.select("script[src], img[src], iframe[src], link[href], form[action], meta").take(48).forEach { el ->
+            append(el.attr("src")).append(' ')
+            append(el.attr("href")).append(' ')
+            append(el.attr("action")).append(' ')
+            append(el.attr("content")).append(' ')
+        }
+        document.select("script:not([src])").take(12).forEach { el ->
+            append(el.data().take(4_096)).append(' ')
+        }
+        document.select("[id], [class]").take(48).forEach { el ->
+            append(el.id()).append(' ').append(el.className()).append(' ')
+        }
+    }.lowercase(Locale.ROOT)
+    return antibotMarkers.any { it in headAndScripts }
 }
 
 /** Paths that mean the site bounced us to its login page. */

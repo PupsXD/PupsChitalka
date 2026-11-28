@@ -4,14 +4,17 @@ import com.ozvuchka.app.data.Annotation
 import com.ozvuchka.app.data.ParagraphStyle
 import com.ozvuchka.app.data.SearchHit
 import com.ozvuchka.app.importer.ImportError
+import com.ozvuchka.app.speech.AudioProfile
 import com.ozvuchka.app.speech.CastMember
 import com.ozvuchka.app.speech.DialogueVoices
 import com.ozvuchka.app.speech.EmotionLevel
 import com.ozvuchka.app.speech.ModelInstallState
+import com.ozvuchka.app.speech.RoleVoice
 import com.ozvuchka.app.speech.RuVoiceInstallState
 import com.ozvuchka.app.speech.RuVoiceUpdateState
 import com.ozvuchka.app.speech.SpeechModel
 import com.ozvuchka.app.speech.SpeechRole
+import com.ozvuchka.app.speech.SpeechTone
 import com.ozvuchka.app.speech.SystemEngineInfo
 import com.ozvuchka.app.speech.SystemVoiceInfo
 import com.ozvuchka.app.speech.VoiceCatalog
@@ -26,7 +29,15 @@ data class LibraryBookUi(
     val progress: Float = 0f,
     val chapterTitle: String = "",
     val lastOpenedAt: Long = 0L,
+    val shelf: String = "",
+    val addedAt: Long = 0L,
+    val isWebBook: Boolean = false,
 )
+
+enum class ReadingMode(val label: String) {
+    PAGINATED("Страницы"),
+    SCROLL("Лента"),
+}
 
 enum class ReaderTheme {
     LIGHT,
@@ -80,6 +91,9 @@ data class ReaderNarrationUi(
     val sleepAtChapterEnd: Boolean = false,
     val voiceReady: Boolean = false,
     val voiceLabel: String = "",
+    val speakerName: String? = null,
+    val tone: SpeechTone = SpeechTone.NEUTRAL,
+    val segmentText: String? = null,
 )
 
 /** A chapter next to the open one, shown at the edge of the pages so a swipe turns into it. */
@@ -151,6 +165,14 @@ data class ReaderUiState(
     val characters: List<CastMember>? = null,
     /** Characters' lines are voiced by gender in the book's language, so the characters' genders matter. */
     val voicesByGender: Boolean = false,
+    /** Each recurring character automatically receives a distinct voice from the narrator's engine. */
+    val voicesAutoCast: Boolean = false,
+    /** Voices available in the current narrator's engine for manual per-character assignment. */
+    val availableRoleVoices: List<RoleVoice> = emptyList(),
+    /** Paginated book view or continuous vertical scroll feed. */
+    val readingMode: ReadingMode = ReadingMode.PAGINATED,
+    /** Next chapter URL for web books, used by the in-app browser fallback on failed loads. */
+    val webNextUrl: String? = null,
 )
 
 /** Shows [paragraph] at [offset]; [mark] briefly highlights a search hit. A new [id] repeats a jump. */
@@ -211,6 +233,13 @@ interface ReaderActions {
     fun translate(text: String)
     fun copyText(text: String)
     fun shareQuote(text: String)
+
+    // Extended v0.3 actions (default no-ops keep legacy test fakes compatible).
+    fun seekBy(seconds: Float) = Unit
+    fun readingModeChanged(mode: ReadingMode) = Unit
+    fun setCharacterVoice(name: String, voice: VoiceChoice?) = Unit
+    fun previewVoice(language: String, voice: VoiceChoice) = Unit
+    fun openBrowserForNextChapter(url: String) = Unit
 }
 
 /** Voice settings for both languages, downloads and installed system engines. */
@@ -249,6 +278,12 @@ data class VoiceSettingsUi(
     val ruVoiceVersion: String? = null,
     /** Whether a newer RuVoice is out. */
     val ruVoiceUpdate: RuVoiceUpdateState = RuVoiceUpdateState(),
+    /** EQ audio profile for narration. */
+    val audioProfile: AudioProfile = AudioProfile.NEUTRAL,
+    /** Encoded [VoiceChoice] strings starred by the reader. */
+    val favoriteVoices: Set<String> = emptySet(),
+    /** Installed disk size per model in bytes, for storage UI. */
+    val modelSizesBytes: Map<SpeechModel, Long> = emptyMap(),
 ) {
     val ruVoiceInstalled: Boolean get() = systemEngines.any { it.packageName == VoiceCatalog.RUVOICE_PACKAGE }
 }
@@ -275,4 +310,10 @@ interface VoiceSettingsActions : RuVoiceSetupActions {
     fun previewDialogue(language: String)
     fun setEmotions(level: EmotionLevel)
     fun previewEmotions(language: String)
+    fun setAudioProfile(profile: AudioProfile) = Unit
+    fun toggleFavoriteVoice(voice: VoiceChoice) = Unit
+    fun selectNarratorWithDialogue(language: String, voice: VoiceChoice, dialogue: DialogueVoices) {
+        selectVoice(language, voice)
+        setDialogue(language, dialogue)
+    }
 }

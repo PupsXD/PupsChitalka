@@ -155,6 +155,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.material.icons.filled.Headphones
+import androidx.compose.material.icons.filled.Language
+import androidx.compose.runtime.snapshotFlow
+import com.ozvuchka.app.speech.SpeechTone
+import kotlinx.coroutines.flow.distinctUntilChanged
 import com.ozvuchka.app.data.BookImages
 import com.ozvuchka.app.data.ParagraphKind
 import com.ozvuchka.app.data.ParagraphStyle
@@ -166,6 +172,22 @@ internal fun speechSpeedLabel(speed: Float): String =
     String.format(Locale.US, "%.2f", speed).trimEnd('0').trimEnd('.') + "×"
 
 internal val speedPresets = listOf(0.8f, 0.9f, 1f, 1.1f, 1.2f, 1.35f, 1.5f, 1.75f, 2f)
+
+internal fun SpeechTone.displayLabel(): String? = when (this) {
+    SpeechTone.NEUTRAL -> null
+    SpeechTone.EXCLAIM -> "Восклицание"
+    SpeechTone.ANGRY -> "Гнев"
+    SpeechTone.COLD -> "Холодно"
+    SpeechTone.UNSURE -> "Неуверенно"
+    SpeechTone.QUIET -> "Тихо"
+    SpeechTone.WHISPER -> "Шёпот"
+    SpeechTone.SAD -> "Грустно"
+    SpeechTone.JOY -> "Радостно"
+    SpeechTone.FEAR -> "Испуганно"
+    SpeechTone.TENDER -> "Нежно"
+    SpeechTone.SURPRISE -> "Удивление"
+    SpeechTone.THOUGHT -> "Мысли"
+}
 
 internal data class ReadingColors(
     val background: Color,
@@ -183,48 +205,48 @@ internal data class ReadingColors(
 
 internal fun ReaderTheme.colors(): ReadingColors = when (this) {
     ReaderTheme.LIGHT -> ReadingColors(
-        background = Color(0xFFFCFBF8),
-        surface = Color(0xFFFFFFFF),
-        text = Color(0xFF272530),
-        muted = Color(0xFF77717C),
-        accent = Color(0xFF51449A),
-        line = Color(0xFFE9E5EC),
-        highlight = Color(0x3351449A),
-        wordHighlight = Color(0x4751449A),
-        marker = Color(0x66FFD54F),
+        background = Color(0xFFFBF8F3),
+        surface = Color(0xFFFFFDF9),
+        text = Color(0xFF201B18),
+        muted = Color(0xFF6E655D),
+        accent = Color(0xFFA84A28),
+        line = Color(0xFFE6DDD1),
+        highlight = Color(0x28A84A28),
+        wordHighlight = Color(0x44A84A28),
+        marker = Color(0x59F4C64D),
     )
     ReaderTheme.SEPIA -> ReadingColors(
-        background = Color(0xFFF5EFE3),
-        surface = Color(0xFFFBF6EC),
-        text = Color(0xFF3C332C),
-        muted = Color(0xFF84786C),
-        accent = Color(0xFF785447),
-        line = Color(0xFFE5D9C8),
-        highlight = Color(0x33A0663F),
-        wordHighlight = Color(0x47A0663F),
-        marker = Color(0x66F2B84B),
+        background = Color(0xFFF4ECE0),
+        surface = Color(0xFFFAF3E8),
+        text = Color(0xFF352B23),
+        muted = Color(0xFF786B5E),
+        accent = Color(0xFF944324),
+        line = Color(0xFFDFD2C0),
+        highlight = Color(0x28944324),
+        wordHighlight = Color(0x44944324),
+        marker = Color(0x59EDB949),
     )
     ReaderTheme.DARK -> ReadingColors(
-        background = Color(0xFF171821),
-        surface = Color(0xFF22232E),
-        text = Color(0xFFE9E6EC),
-        muted = Color(0xFFA9A3B1),
-        accent = Color(0xFFCCBFFF),
-        line = Color(0xFF393845),
-        highlight = Color(0x40CCBFFF),
-        wordHighlight = Color(0x4DCCBFFF),
-        marker = Color(0x4DFFD54F),
+        background = Color(0xFF161412),
+        surface = Color(0xFF201D1A),
+        text = Color(0xFFECE6DE),
+        muted = Color(0xFF9E958C),
+        accent = Color(0xFFE69672),
+        line = Color(0xFF332E29),
+        highlight = Color(0x38E69672),
+        wordHighlight = Color(0x52E69672),
+        marker = Color(0x48F2C655),
     )
     ReaderTheme.BLACK -> ReadingColors(
         background = Color(0xFF000000),
-        surface = Color(0xFF121214),
-        text = Color(0xFFD6D3DA),
-        muted = Color(0xFF8C8794),
-        accent = Color(0xFFB9A7FF),
-        line = Color(0xFF26262B),
-        highlight = Color(0x4DB9A7FF),
-        wordHighlight = Color(0x59B9A7FF),
-        marker = Color(0x4DFFC94D),
+        surface = Color(0xFF12100E),
+        text = Color(0xFFDDD6CE),
+        muted = Color(0xFF8E867D),
+        accent = Color(0xFFE69672),
+        line = Color(0xFF262320),
+        highlight = Color(0x38E69672),
+        wordHighlight = Color(0x52E69672),
+        marker = Color(0x48F2C655),
     )
 }
 
@@ -247,12 +269,15 @@ fun ReaderScreen(
     actions: ReaderActions,
     pageTurns: Flow<Int>,
     modifier: Modifier = Modifier,
+    initialAudioMode: Boolean = false,
 ) {
     val colors = state.theme.colors()
     val currentActions by rememberUpdatedState(actions)
     val currentState by rememberUpdatedState(state)
+    var audioMode by rememberSaveable(state.bookId) { mutableStateOf(initialAudioMode) }
+    LaunchedEffect(initialAudioMode) { if (initialAudioMode) audioMode = true }
     var chromeVisible by rememberSaveable { mutableStateOf(true) }
-    LaunchedEffect(chromeVisible) { currentActions.chromeVisibilityChanged(chromeVisible) }
+    LaunchedEffect(chromeVisible, audioMode) { currentActions.chromeVisibilityChanged(chromeVisible || audioMode) }
     DisposableEffect(Unit) { onDispose { currentActions.chromeVisibilityChanged(true) } }
     var showSettings by rememberSaveable { mutableStateOf(false) }
     var showContents by rememberSaveable { mutableStateOf(false) }
@@ -297,12 +322,66 @@ fun ReaderScreen(
     Box(
         modifier.fillMaxSize().background(colors.background).drawWithContent {
             drawContent()
-            if (state.warmLight > 0f) {
+            if (!audioMode && state.warmLight > 0f) {
                 drawRect(Color(0xFFFF8A3D), alpha = state.warmLight * 0.35f, blendMode = BlendMode.Multiply)
             }
-            if (veil > 0f) drawRect(Color.Black, alpha = veil)
+            if (!audioMode && veil > 0f) drawRect(Color.Black, alpha = veil)
         },
     ) {
+        if (audioMode) {
+            val quote = state.narration.segmentText?.takeIf { it.isNotBlank() }
+                ?: state.paragraphs.getOrNull(state.narration.paragraphIndex ?: pageStart.first).orEmpty()
+            ReaderAudiobookPlayer(
+                bookId = state.bookId,
+                bookTitle = state.title,
+                author = state.author,
+                chapterTitle = state.chapterTitle,
+                chapterIndex = state.chapterIndex,
+                chapterCount = state.chapterCount,
+                overallProgress = state.overallProgress,
+                chapterProgress = state.chapterProgress,
+                liveQuote = quote,
+                speakerLabel = state.narration.speakerName,
+                emotionLabel = state.narration.tone.displayLabel(),
+                narration = state.narration,
+                colors = colors,
+                onBack = actions::back,
+                onSwitchToText = { audioMode = false },
+                onPlayPause = actions::playPause,
+                onPreviousSentence = actions::previousSentence,
+                onNextSentence = actions::nextSentence,
+                onSeekBy = actions::seekBy,
+                onSetSpeed = actions::setSpeed,
+                onSetSleepTimer = actions::setSleepTimer,
+                onOpenVoices = actions::openVoices,
+                onOpenContents = { showContents = true },
+            )
+        } else if (state.readingMode == ReadingMode.SCROLL) {
+            ReaderScrollView(
+                state = state,
+                colors = colors,
+                safeInsets = safeInsets,
+                margin = margin,
+                searchMark = searchMark,
+                pageTurns = pageTurns,
+                onToggleChrome = { chromeVisible = !chromeVisible },
+                onPositionUpdate = { firstParagraph, remainingChars ->
+                    pageStart = firstParagraph to 0
+                    val startFrac = positionOf(firstParagraph, 0)
+                    pageAnchor = startFrac
+                    pageSpan = startFrac to positionOf((firstParagraph + 1).coerceAtMost(state.paragraphs.size), 0)
+                    charactersLeft = remainingChars
+                    currentActions.readingProgressChanged((state.chapterIndex + startFrac) / state.chapterCount.coerceAtLeast(1))
+                },
+                onSearchMark = { searchMark = it },
+                onWordLongPress = { target ->
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    wordTarget = target
+                },
+                onPicture = { viewerPicture = it },
+                actions = actions,
+            )
+        } else {
         BoxWithConstraints(Modifier.fillMaxSize()) {
             // The page's paddings round each side to whole pixels, so the text box is worked out the
             // same way. Measured a pixel wider than drawn, a page's last lines hold fewer words on
@@ -467,11 +546,50 @@ fun ReaderScreen(
                                     onLayout = { _, _, _ -> },
                                 )
                             } else {
-                                Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+                                Column(
+                                    Modifier.fillMaxSize().padding(horizontal = 16.dp),
+                                    verticalArrangement = Arrangement.Center,
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                ) {
                                     if (neighbour == null) {
-                                        CircularProgressIndicator(color = colors.accent, strokeWidth = 2.dp, modifier = Modifier.size(28.dp))
-                                        Spacer(Modifier.height(14.dp))
-                                        Text("Загружаем следующую главу…", color = colors.muted, style = MaterialTheme.typography.bodyMedium)
+                                        val load = state.webChapterLoad
+                                        if (load is WebChapterLoadUi.Failed) {
+                                            Text(
+                                                "Не удалось загрузить следующую главу",
+                                                color = colors.text,
+                                                style = MaterialTheme.typography.titleMedium,
+                                                textAlign = TextAlign.Center,
+                                            )
+                                            Spacer(Modifier.height(8.dp))
+                                            Text(
+                                                load.error.hint,
+                                                color = colors.muted,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                textAlign = TextAlign.Center,
+                                            )
+                                            Spacer(Modifier.height(16.dp))
+                                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                                if (load.error.retryable) {
+                                                    OutlinedButton(onClick = actions::importNextChapter) {
+                                                        Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                                        Spacer(Modifier.width(6.dp))
+                                                        Text("Повторить")
+                                                    }
+                                                }
+                                                val nextUrl = state.webNextUrl
+                                                if (load.error.supportsBrowserFallback && nextUrl != null) {
+                                                    FilledTonalButton(onClick = { actions.openBrowserForNextChapter(nextUrl) }) {
+                                                        Icon(Icons.Filled.Language, contentDescription = null, modifier = Modifier.size(18.dp))
+                                                        Spacer(Modifier.width(6.dp))
+                                                        Text("В браузере")
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            CircularProgressIndicator(color = colors.accent, strokeWidth = 2.dp, modifier = Modifier.size(28.dp))
+                                            Spacer(Modifier.height(14.dp))
+                                            Text("Загружаем следующую главу…", color = colors.muted, style = MaterialTheme.typography.bodyMedium)
+                                        }
                                     } else {
                                         Text(neighbour.label, color = colors.accent, style = readerLabelStyle)
                                         Spacer(Modifier.height(ReaderRhythm.headingGap))
@@ -582,9 +700,10 @@ fun ReaderScreen(
                 }
             }
         }
+        }
 
         AnimatedVisibility(
-            visible = chromeVisible,
+            visible = !audioMode && chromeVisible,
             modifier = Modifier.align(Alignment.TopCenter),
             enter = slideInVertically { -it } + fadeIn(),
             exit = slideOutVertically { -it } + fadeOut(),
@@ -620,7 +739,7 @@ fun ReaderScreen(
             )
         }
         AnimatedVisibility(
-            visible = chromeVisible,
+            visible = !audioMode && chromeVisible,
             modifier = Modifier.align(Alignment.BottomCenter),
             enter = slideInVertically { it } + fadeIn(),
             exit = slideOutVertically { it } + fadeOut(),
@@ -633,11 +752,12 @@ fun ReaderScreen(
                 charactersLeft = charactersLeft,
                 onPageChange = { requestedPage = it },
                 onContents = { showContents = true },
+                onAudioMode = { audioMode = true },
                 actions = actions,
             )
         }
         AnimatedVisibility(
-            visible = !chromeVisible && state.narration.active,
+            visible = !audioMode && !chromeVisible && state.narration.active,
             modifier = Modifier.align(Alignment.BottomEnd).windowInsetsPadding(ChromeBottomInsets).padding(end = 14.dp, bottom = 10.dp),
             enter = fadeIn(),
             exit = fadeOut(),
@@ -708,7 +828,12 @@ fun ReaderScreen(
     characterTarget?.let { member ->
         // The list may have changed since the dialog opened: show the member as it is now.
         val current = state.characters?.firstOrNull { it.name == member.name } ?: member
-        CharacterVoiceDialog(current, actions) { characterTarget = null }
+        CharacterVoiceDialog(
+            member = current,
+            actions = actions,
+            availableVoices = state.availableRoleVoices,
+            language = state.language,
+        ) { characterTarget = null }
     }
     wordTarget?.let { target ->
         WordActionsSheet(
@@ -924,17 +1049,16 @@ private fun PageBlock(
         )
     }
     if (kind == ParagraphKind.NOTE) {
-        // A note or a sidebar: set off by a bar on the left and a light tint.
-        Row(
+        // Editorial inset card with subtle hairline border (exact ReaderInsets kept for pagination).
+        Box(
             Modifier.fillMaxWidth()
-                .clip(RoundedCornerShape(topEnd = 8.dp, bottomEnd = 8.dp))
-                .background(colors.accent.copy(alpha = 0.06f))
-                .height(IntrinsicSize.Min),
+                .clip(RoundedCornerShape(10.dp))
+                .background(colors.accent.copy(alpha = 0.055f))
+                .border(1.dp, colors.line, RoundedCornerShape(10.dp)),
         ) {
-            Box(Modifier.width(3.dp).fillMaxHeight().background(colors.accent.copy(alpha = 0.55f)))
             text(
-                Modifier.weight(1f).padding(
-                    start = ReaderInsets.noteStart - 3.dp,
+                Modifier.fillMaxWidth().padding(
+                    start = ReaderInsets.noteStart,
                     end = ReaderInsets.noteEnd,
                     top = ReaderInsets.noteVertical,
                     bottom = ReaderInsets.noteVertical,
@@ -1171,7 +1295,7 @@ private fun ReaderTopBar(
     onSearch: () -> Unit,
     onBookmark: () -> Unit,
 ) {
-    Surface(color = colors.surface, shadowElevation = 3.dp) {
+    Surface(color = colors.surface, shadowElevation = 2.dp) {
         // Padding for the status bar whether or not it is shown: the bar slides in over this band,
         // so the panel keeps its height while both animate.
         Column(Modifier.fillMaxWidth().windowInsetsPadding(ChromeTopInsets)) {
@@ -1234,6 +1358,7 @@ private fun ReaderBottomPanel(
     charactersLeft: Int,
     onPageChange: (Int) -> Unit,
     onContents: () -> Unit,
+    onAudioMode: () -> Unit,
     actions: ReaderActions,
 ) {
     Surface(color = colors.surface, shadowElevation = 8.dp, shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp)) {
@@ -1243,7 +1368,11 @@ private fun ReaderBottomPanel(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    "Стр. ${pageIndex + 1} из $pageCount",
+                    if (state.readingMode == ReadingMode.SCROLL) {
+                        "Глава · ${(state.chapterProgress * 100).roundToInt()}%"
+                    } else {
+                        "Стр. ${pageIndex + 1} из $pageCount"
+                    },
                     color = colors.text,
                     style = MaterialTheme.typography.labelLarge,
                 )
@@ -1259,7 +1388,7 @@ private fun ReaderBottomPanel(
                     style = MaterialTheme.typography.labelMedium,
                 )
             }
-            if (pageCount > 1) {
+            if (state.readingMode == ReadingMode.PAGINATED && pageCount > 1) {
                 var dragging by remember { mutableStateOf<Float?>(null) }
                 Slider(
                     value = dragging ?: pageIndex.toFloat(),
@@ -1296,10 +1425,15 @@ private fun ReaderBottomPanel(
                 Spacer(Modifier.weight(1f))
                 val load = state.webChapterLoad
                 val hasRealNext = state.chapterIndex + 1 < state.chapterCount
+                val browserOnly = load is WebChapterLoadUi.Failed && !load.error.retryable &&
+                    load.error.supportsBrowserFallback && state.webNextUrl != null
                 TextButton(
                     onClick = {
-                        if (hasRealNext) actions.changeChapter(state.chapterIndex + 1)
-                        else actions.importNextChapter()
+                        when {
+                            hasRealNext -> actions.changeChapter(state.chapterIndex + 1)
+                            browserOnly -> actions.openBrowserForNextChapter(state.webNextUrl!!)
+                            else -> actions.importNextChapter()
+                        }
                     },
                     enabled = hasRealNext || load != WebChapterLoadUi.None,
                     colors = ButtonDefaults.textButtonColors(contentColor = colors.accent),
@@ -1309,6 +1443,7 @@ private fun ReaderBottomPanel(
                             hasRealNext -> "Глава"
                             load is WebChapterLoadUi.Loading ->
                                 if (load.site.isBlank()) "Загрузка…" else "Загрузка: ${load.site}…"
+                            browserOnly -> "В браузере"
                             load is WebChapterLoadUi.Failed -> "Ошибка · повторить"
                             else -> "Загрузить"
                         },
@@ -1316,6 +1451,7 @@ private fun ReaderBottomPanel(
                     Icon(
                         when {
                             hasRealNext -> Icons.AutoMirrored.Filled.NavigateNext
+                            browserOnly -> Icons.Filled.Language
                             load is WebChapterLoadUi.Failed -> Icons.Filled.Refresh
                             else -> Icons.Filled.Download
                         },
@@ -1325,7 +1461,14 @@ private fun ReaderBottomPanel(
             }
             HorizontalDivider(color = colors.line, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
             NarrationControls(state, colors, actions)
-            if (state.narration.voiceReady) VoiceCaption(state.narration, colors, actions::openVoices)
+            if (state.narration.voiceReady) {
+                VoiceCaption(
+                    narration = state.narration,
+                    colors = colors,
+                    onOpenVoices = actions::openVoices,
+                    onOpenPlayer = onAudioMode,
+                )
+            }
         }
     }
 }
@@ -1339,25 +1482,60 @@ private fun remainingLabel(minutes: Float, listening: Boolean): String {
     }
 }
 
-/** Which voice reads this chapter; a tap opens the engine and voice picker. */
+/** Which voice reads this chapter; tap opens the voice picker or full-screen audio player. */
 @Composable
-private fun VoiceCaption(narration: ReaderNarrationUi, colors: ReadingColors, onClick: () -> Unit) {
+private fun VoiceCaption(
+    narration: ReaderNarrationUi,
+    colors: ReadingColors,
+    onOpenVoices: () -> Unit,
+    onOpenPlayer: () -> Unit,
+) {
     Row(
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 20.dp, vertical = 6.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(Icons.Filled.RecordVoiceOver, contentDescription = null, tint = colors.muted, modifier = Modifier.size(16.dp))
-        Spacer(Modifier.width(8.dp))
+        Row(
+            modifier = Modifier.weight(1f).clickable(onClick = onOpenVoices),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Icons.Filled.RecordVoiceOver, contentDescription = null, tint = colors.muted, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(8.dp))
+            Text(
+                "Читает: ${narration.voiceLabel}",
+                color = colors.muted,
+                style = MaterialTheme.typography.labelMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(Modifier.width(10.dp))
+        Surface(
+            onClick = onOpenPlayer,
+            shape = RoundedCornerShape(999.dp),
+            color = colors.accent.copy(alpha = 0.12f),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(Icons.Filled.Headphones, contentDescription = null, tint = colors.accent, modifier = Modifier.size(14.dp))
+                Text(
+                    "Плеер",
+                    color = colors.accent,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+        Spacer(Modifier.width(12.dp))
         Text(
-            "Читает: ${narration.voiceLabel}",
-            color = colors.muted,
+            "Сменить",
+            color = colors.accent,
             style = MaterialTheme.typography.labelMedium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.clickable(onClick = onOpenVoices).padding(vertical = 4.dp),
         )
-        Spacer(Modifier.width(8.dp))
-        Text("Сменить", color = colors.accent, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
     }
 }
 
@@ -1614,6 +1792,18 @@ private fun ReaderSettingsSheet(
                 Text("Оформление", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
             }
             item {
+                SettingsLabel("Режим чтения")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ReadingMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = state.readingMode == mode,
+                            onClick = { actions.readingModeChanged(mode) },
+                            label = { Text(mode.label) },
+                        )
+                    }
+                }
+            }
+            item {
                 SettingsLabel("Тема")
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ThemeChoice("Светлая", ReaderTheme.LIGHT, state.theme, actions::themeChanged, Modifier.weight(1f))
@@ -1707,7 +1897,7 @@ private fun ReaderSettingsSheet(
                 )
                 ToggleRow(
                     title = "Подсвечивать слово при озвучке",
-                    subtitle = "Для голосов, которые сообщают границы слов, например RuVoice",
+                    subtitle = "Точно у RuVoice и системных голосов, приближённо у встроенных нейросетей",
                     checked = state.highlightWords,
                     onChange = actions::highlightWordsChanged,
                 )
@@ -1828,6 +2018,303 @@ private fun ThemeChoice(
         Box(
             Modifier.size(7.dp).clip(CircleShape)
                 .background(if (theme == selected) colors.accent else colors.line),
+        )
+    }
+}
+
+/**
+ * Continuous vertical scroll reading view: smooth LazyColumn over chapter paragraphs with identical
+ * editorial typography, notes, images, tables, live narration auto-scroll & word highlighting,
+ * long-press word actions, and chapter navigation footer.
+ */
+@Composable
+private fun ReaderScrollView(
+    state: ReaderUiState,
+    colors: ReadingColors,
+    safeInsets: PaddingValues,
+    margin: androidx.compose.ui.unit.Dp,
+    searchMark: ReaderJump?,
+    pageTurns: Flow<Int>,
+    onToggleChrome: () -> Unit,
+    onPositionUpdate: (firstParagraph: Int, remainingChars: Int) -> Unit,
+    onSearchMark: (ReaderJump?) -> Unit,
+    onWordLongPress: (WordTarget) -> Unit,
+    onPicture: (ParagraphStyle) -> Unit,
+    actions: ReaderActions,
+) {
+    key(state.bookId, state.chapterIndex) {
+    val initialParagraph = remember(state.bookId, state.chapterIndex) {
+        (state.chapterProgress * state.paragraphs.size).toInt().coerceIn(0, state.paragraphs.size)
+    }
+    val initialItem = if (initialParagraph > 0) initialParagraph + 1 else 0
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = initialItem)
+    val density = LocalDensity.current
+    val currentView = remember(state.chapterIndex, state.chapterTitle, state.chapterCount, state.paragraphs, state.styles, state.language) {
+        ChapterView(
+            state.chapterIndex, state.chapterTitle, chapterLabel(state.chapterIndex, state.chapterCount),
+            state.paragraphs, state.styles, state.language,
+        )
+    }
+
+    // Track scroll position after initial restoration settles so chapter transitions never overwrite the new chapter's offset.
+    LaunchedEffect(listState, state.paragraphs) {
+        var settled = false
+        snapshotFlow { listState.firstVisibleItemIndex }
+            .distinctUntilChanged()
+            .collect { itemIndex ->
+                if (!settled) {
+                    settled = true
+                    if (initialItem > 0 && itemIndex == 0) return@collect
+                }
+                val paragraph = (itemIndex - 1).coerceIn(0, (state.paragraphs.size - 1).coerceAtLeast(0))
+                val remaining = state.paragraphs.drop(paragraph).sumOf { it.length }
+                onPositionUpdate(paragraph, remaining)
+            }
+    }
+
+    // Volume-key page turn support in scroll mode.
+    LaunchedEffect(pageTurns, listState) {
+        pageTurns.collect { direction ->
+            val delta = with(density) { 420.dp.toPx() } * direction
+            listState.scrollBy(delta)
+        }
+    }
+
+    // Jump to bookmark, quote, or search hit.
+    LaunchedEffect(state.jump?.id) {
+        val jump = state.jump ?: return@LaunchedEffect
+        if (jump.chapter != state.chapterIndex) return@LaunchedEffect
+        listState.scrollToItem((jump.paragraph + 1).coerceIn(0, state.paragraphs.size))
+        onSearchMark(jump.takeIf { it.mark != null })
+    }
+
+    // Follow active narration automatically when not dragging.
+    LaunchedEffect(state.narration.paragraphIndex) {
+        val paragraph = state.narration.paragraphIndex ?: return@LaunchedEffect
+        if (listState.isScrollInProgress) return@LaunchedEffect
+        val targetItem = if (paragraph < 0) 0 else paragraph + 1
+        val visible = listState.layoutInfo.visibleItemsInfo.any { it.index == targetItem }
+        if (!visible) {
+            listState.animateScrollToItem(targetItem.coerceIn(0, state.paragraphs.size))
+        }
+    }
+
+    LazyColumn(
+        state = listState,
+        modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(Unit) { detectTapGestures(onTap = { onToggleChrome() }) },
+        contentPadding = PaddingValues(
+            start = margin + safeInsets.calculateLeftPadding(LocalLayoutDirection.current),
+            end = margin + safeInsets.calculateRightPadding(LocalLayoutDirection.current),
+            top = safeInsets.calculateTopPadding() + 28.dp,
+            bottom = safeInsets.calculateBottomPadding() + 96.dp,
+        ),
+        verticalArrangement = Arrangement.spacedBy(if (state.typography.paragraphIndent) 8.dp else 14.dp),
+    ) {
+        item(key = "chapter-heading") {
+            ChapterHeading(
+                title = currentView.title,
+                colors = colors,
+                label = currentView.label,
+                typography = state.typography,
+                highlighted = state.narration.paragraphIndex == -1,
+            )
+        }
+        if (state.paragraphs.isEmpty()) {
+            item(key = "empty-chapter") {
+                Text("В этой главе пока нет доступного текста.", color = colors.muted)
+            }
+        } else {
+            itemsIndexed(state.paragraphs, key = { idx, _ -> "p-$idx" }) { index, paragraph ->
+                val style = state.styles[index]
+                val block = ReaderBlock(
+                    paragraphIndex = index,
+                    startOffset = 0,
+                    text = paragraph,
+                    visibleLength = paragraph.length,
+                    paragraphStart = true,
+                    maxLines = Int.MAX_VALUE,
+                    gapPx = 0,
+                    style = style,
+                    widthPx = with(density) { 320.dp.roundToPx() },
+                    heightPx = if (style?.kind == ParagraphKind.IMAGE && style.width > 0 && style.height > 0) {
+                        with(density) { (320.dp * style.height / style.width).coerceAtMost(420.dp).roundToPx() }
+                    } else {
+                        with(density) { 220.dp.roundToPx() }
+                    },
+                )
+                ScrollParagraphBlock(
+                    block = block,
+                    view = currentView,
+                    state = state,
+                    colors = colors,
+                    searchMark = searchMark,
+                    onToggleChrome = onToggleChrome,
+                    onWordLongPress = { offset ->
+                        wordTargetAt(state.paragraphs, index, offset, state.language)?.let(onWordLongPress)
+                    },
+                    onPicture = onPicture,
+                )
+            }
+        }
+        item(key = "chapter-footer") {
+            Spacer(Modifier.height(24.dp))
+            HorizontalDivider(color = colors.line)
+            Spacer(Modifier.height(16.dp))
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                val load = state.webChapterLoad
+                if (state.chapterIndex + 1 < state.chapterCount) {
+                    FilledTonalButton(
+                        onClick = { actions.changeChapter(state.chapterIndex + 1) },
+                        shape = RoundedCornerShape(14.dp),
+                    ) {
+                        Text("Следующая глава")
+                        Spacer(Modifier.width(6.dp))
+                        Icon(Icons.AutoMirrored.Filled.NavigateNext, contentDescription = null)
+                    }
+                } else if (load is WebChapterLoadUi.Ready) {
+                    FilledTonalButton(
+                        onClick = actions::importNextChapter,
+                        shape = RoundedCornerShape(14.dp),
+                    ) {
+                        Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Загрузить следующую главу")
+                    }
+                } else if (load is WebChapterLoadUi.Loading) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        CircularProgressIndicator(color = colors.accent, strokeWidth = 2.dp, modifier = Modifier.size(20.dp))
+                        Text("Загружаем следующую главу…", color = colors.muted, style = MaterialTheme.typography.bodyMedium)
+                    }
+                } else if (load is WebChapterLoadUi.Failed) {
+                    Text(
+                        load.error.hint,
+                        color = colors.muted,
+                        style = MaterialTheme.typography.bodySmall,
+                        textAlign = TextAlign.Center,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (load.error.retryable) {
+                            OutlinedButton(onClick = actions::importNextChapter) {
+                                Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Повторить")
+                            }
+                        }
+                        val nextUrl = state.webNextUrl
+                        if (load.error.supportsBrowserFallback && nextUrl != null) {
+                            FilledTonalButton(onClick = { actions.openBrowserForNextChapter(nextUrl) }) {
+                                Icon(Icons.Filled.Language, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("В браузере")
+                            }
+                        }
+                    }
+                }
+                if (state.chapterIndex > 0) {
+                    TextButton(onClick = { actions.changeChapter(state.chapterIndex - 1) }) {
+                        Icon(Icons.AutoMirrored.Filled.NavigateBefore, contentDescription = null, tint = colors.muted)
+                        Text("Предыдущая глава", color = colors.muted)
+                    }
+                }
+            }
+        }
+    }
+    }
+}
+
+@Composable
+private fun ScrollParagraphBlock(
+    block: ReaderBlock,
+    view: ChapterView,
+    state: ReaderUiState,
+    colors: ReadingColors,
+    searchMark: ReaderJump?,
+    onToggleChrome: () -> Unit,
+    onWordLongPress: (Int) -> Unit,
+    onPicture: (ParagraphStyle) -> Unit,
+) {
+    val kind = block.style?.kind
+    if (kind == ParagraphKind.IMAGE) {
+        PagePicture(block, state.bookId, colors, onPicture) { _, _ -> }
+        return
+    }
+    if (kind == ParagraphKind.TABLE_ROW || kind == ParagraphKind.TABLE_HEADER) {
+        val cells = block.text.split('\t')
+        val spoken = state.narration.paragraphIndex == block.paragraphIndex
+        val cellStyle = readerStyleFor(kind, state.typography, view.language)
+        Row(
+            Modifier.fillMaxWidth()
+                .background(
+                    when {
+                        spoken -> colors.highlight
+                        kind == ParagraphKind.TABLE_HEADER -> colors.accent.copy(alpha = 0.10f)
+                        else -> Color.Transparent
+                    },
+                )
+                .border(0.5.dp, colors.line),
+        ) {
+            cells.forEach { cell ->
+                Text(
+                    cell,
+                    modifier = Modifier.weight(1f).padding(horizontal = ReaderInsets.cellHorizontal, vertical = ReaderInsets.cellVertical),
+                    color = colors.text,
+                    style = cellStyle,
+                )
+            }
+        }
+        return
+    }
+    val sceneBreak = block.text == SCENE_BREAK
+    val marked = markedText(block, view, state, colors, live = true, searchMark = searchMark)
+    val textStyle = readerStyleFor(kind, state.typography, view.language, block.paragraphStart, centered = sceneBreak)
+    val color = when {
+        sceneBreak || kind == ParagraphKind.CAPTION -> colors.muted
+        kind == ParagraphKind.HEADING -> colors.accent
+        else -> colors.text
+    }
+    var textLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    val gestureModifier = Modifier.pointerInput(block.paragraphIndex, block.text) {
+        detectTapGestures(
+            onTap = { onToggleChrome() },
+            onLongPress = { pos ->
+                val offset = textLayout?.getOffsetForPosition(pos) ?: 0
+                onWordLongPress(offset.coerceIn(0, block.visibleLength))
+            },
+        )
+    }
+    if (kind == ParagraphKind.NOTE) {
+        Box(
+            Modifier.fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(colors.accent.copy(alpha = 0.055f))
+                .border(1.dp, colors.line, RoundedCornerShape(10.dp)),
+        ) {
+            Text(
+                marked,
+                modifier = gestureModifier.fillMaxWidth().padding(
+                    start = ReaderInsets.noteStart,
+                    end = ReaderInsets.noteEnd,
+                    top = ReaderInsets.noteVertical,
+                    bottom = ReaderInsets.noteVertical,
+                ),
+                color = color,
+                style = textStyle,
+                onTextLayout = { textLayout = it },
+            )
+        }
+    } else {
+        Text(
+            marked,
+            modifier = gestureModifier.fillMaxWidth(),
+            color = color,
+            style = textStyle,
+            onTextLayout = { textLayout = it },
         )
     }
 }

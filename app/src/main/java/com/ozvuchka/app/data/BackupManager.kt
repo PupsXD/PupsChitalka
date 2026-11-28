@@ -166,7 +166,9 @@ object BackupManager {
                 name.startsWith("prefs/") -> {
                     val pref = prefNames.find { name == "prefs/$it.json" } ?: continue
                     val data = json() as JSONObject
-                    contents.prefs[pref] = data.keys().asSequence().associateWith { decodePreference(data.getJSONObject(it)) }
+                    val decoded = data.keys().asSequence().associateWith { decodePreference(data.getJSONObject(it)) }
+                    validatePreferences(pref, decoded)
+                    contents.prefs[pref] = decoded
                 }
             }
         }
@@ -197,10 +199,44 @@ object BackupManager {
             "S" -> value as String
             "I" -> (value as Long).also { require(it in Int.MIN_VALUE..Int.MAX_VALUE) }.toInt()
             "L" -> value as Long
-            "F" -> value.toString().toFloat()
+            "F" -> value.toString().toFloat().also { require(it.isFinite()) { "Non-finite float preference" } }
             "B" -> value as Boolean
             "SS" -> (value as JSONArray).let { array -> List(array.length()) { array.get(it) as String }.toSet() }
             else -> throw IllegalArgumentException("Unknown preference type")
+        }
+    }
+
+    private fun validatePreferences(prefName: String, values: Map<String, Any>) {
+        when (prefName) {
+            "reading_positions", "pronunciations", "characters" -> {
+                for ((key, value) in values) {
+                    require(value is String) { "Preference $prefName.$key must be String" }
+                }
+            }
+            "reader" -> {
+                for ((key, value) in values) {
+                    when (key) {
+                        "fontSizeSp" -> require(value is Float && value in 8f..64f) { "Invalid $key" }
+                        "lineSpacing" -> require(value is Float && value in 0.8f..3.5f) { "Invalid $key" }
+                        "readerBrightness" -> require(value is Float && value in -1f..1f) { "Invalid $key" }
+                        "warmLight" -> require(value is Float && value in 0f..1f) { "Invalid $key" }
+                        "speechSpeed" -> require(value is Float && value in 0.25f..4f) { "Invalid $key" }
+                        "pauseScale" -> require(value is Float && value in 0.2f..4f) { "Invalid $key" }
+                        "voiceId" -> require(value is Int && value in 0..64) { "Invalid $key" }
+                        "supertonicSteps" -> require(value is Int && value in 1..64) { "Invalid $key" }
+                        "useSerif", "justify", "paragraphIndent", "volumeKeysTurnPages",
+                        "keepScreenOn", "highlightWords", "autoLoadWebChapters",
+                        "ruVoiceOfferDismissed", "preferFullVoice", "voiceRuChosen" ->
+                            require(value is Boolean) { "Invalid $key" }
+                        "appTheme", "readingMode", "readerFont", "margin", "theme",
+                        "voiceRu", "voiceEn", "dialogueModeRu", "dialogueModeEn",
+                        "dialogueVoiceRu", "dialogueVoiceEn", "dialogueMaleRu", "dialogueMaleEn",
+                        "dialogueFemaleRu", "dialogueFemaleEn", "emotions", "audioProfile" ->
+                            require(value is String) { "Invalid $key" }
+                        "favoriteVoices" -> require(value is Set<*>) { "Invalid $key" }
+                    }
+                }
+            }
         }
     }
 
