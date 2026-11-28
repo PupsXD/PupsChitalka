@@ -82,4 +82,30 @@ class SpeechTextChunkerTest {
 
         assertEquals(listOf("Она сказала: «Я вернусь».", "Потом ушла."), chunks.map { it.text })
     }
+
+    @Test
+    fun periodsAfterAcronymsAndBeforeSpacedNumbersSplitSentences() {
+        assertEquals(listOf("США.", "Наступило утро."), splitForSpeech("США. Наступило утро.", "ru").map { it.text })
+        assertEquals(listOf("Он вернулся.", "15 минут спустя."),
+            splitForSpeech("Он вернулся. 15 минут спустя.", "ru").map { it.text })
+        assertEquals(listOf("А. С. Пушкин"), splitForSpeech("А. С. Пушкин", "ru").map { it.text })
+        assertEquals(listOf("05.12.2020"), splitForSpeech("05.12.2020", "ru").map { it.text })
+        assertEquals(listOf("Цена 3.14 руб. за грамм.", "Я ушёл."),
+            splitForSpeech("Цена 3.14 руб. за грамм. Я ушёл.", "ru").map { it.text })
+    }
+
+    @Test
+    fun rapidDialogueSpansBlankParagraphsAndUsesShorterPauses() {
+        val paragraphs = listOf("― Привет!", "", "― Как ты?", "Они улыбнулись.", "― Хорошо.")
+        val segments = chapterSegments(0, null, paragraphs, splitDialogue = true)
+        assertEquals(listOf(0, 2, 3, 4), segments.map { it.paragraph })
+        assertEquals(listOf(SegmentPause.DIALOGUE_TURN, SegmentPause.PARAGRAPH,
+            SegmentPause.PARAGRAPH, SegmentPause.CHAPTER_END), segments.map { it.pause })
+        assertEquals(300, segments.first().pause.baseMs)
+        val singleVoice = chapterSegments(0, null, paragraphs)
+        assertEquals(SegmentPause.DIALOGUE_TURN, singleVoice.first().pause)
+        assertEquals(SpeechRole.NARRATOR, singleVoice.first().role)
+        assertEquals(listOf("Он проснулся.", "― Доброе утро."),
+            splitForSpeech("Он проснулся. ― Доброе утро.", "ru").map { it.text })
+    }
 }

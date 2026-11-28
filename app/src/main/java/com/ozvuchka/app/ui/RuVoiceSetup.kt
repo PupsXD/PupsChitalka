@@ -1,5 +1,6 @@
 package com.ozvuchka.app.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -16,12 +17,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -30,7 +30,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.ozvuchka.app.speech.RuVoiceInstallState
 import com.ozvuchka.app.speech.RuVoiceInstallState.Stage
 import com.ozvuchka.app.speech.RuVoiceUpdateState
@@ -130,9 +129,7 @@ internal fun ruVoiceVersionLine(version: String?, update: RuVoiceUpdateState): S
 }
 
 /**
- * RuVoice that is already on the phone: its version and the way to update it. A newer build is
- * downloaded and installed over the old one the same way the first install goes; the light build,
- * whose voices come as a separate pack, is left to the releases page.
+ * RuVoice that is already on the phone: its version and the way to update it.
  */
 @Composable
 internal fun RuVoiceUpdateBody(
@@ -160,7 +157,7 @@ internal fun RuVoiceUpdateBody(
             }
             UpdateStage.AVAILABLE -> {
                 Text(
-                    "Вышла новая версия ${update.latest}" + if (update.size > 0) " (≈ ${megabytes(update.size)} МБ)" else "",
+                    "Вышла новая версия ${update.latest}" + if (update.size > 0) " (≈\u00A0${megabytes(update.size)}\u00A0МБ)" else "",
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.Medium,
                 )
@@ -187,29 +184,36 @@ internal fun RuVoiceUpdateBody(
 /** The library's offer of RuVoice on a fresh install, until it is installed or put off. */
 @Composable
 internal fun RuVoiceOfferCard(state: RuVoiceInstallState, actions: RuVoiceSetupActions, onDismiss: () -> Unit) {
-    Card(
+    Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(24.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        elevation = CardDefaults.cardElevation(defaultElevation = 3.dp),
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
     ) {
         Column(Modifier.padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
-                    modifier = Modifier.size(40.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primaryContainer),
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.secondaryContainer),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
                         Icons.Filled.RecordVoiceOver,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.size(22.dp),
+                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.size(20.dp),
                     )
                 }
                 Spacer(Modifier.width(12.dp))
-                Column {
-                    Text("РУССКИЙ ГОЛОС", color = MaterialTheme.colorScheme.primary, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp)
-                    Text("RuVoice · Silero v5", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Column(Modifier.weight(1f)) {
+                    Text("RuVoice · Silero v5", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "Быстрая офлайн-озвучка на русском",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
             Spacer(Modifier.height(10.dp))

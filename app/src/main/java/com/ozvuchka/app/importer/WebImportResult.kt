@@ -9,7 +9,7 @@ import kotlinx.coroutines.delay
  */
 sealed interface ImportResult {
     data class Success(val chapter: WebChapter) : ImportResult
-    /** A recognized Standard Ebooks part divider with no chapter text and an announced next link. */
+    /** A recognized part divider with no chapter text and an announced next link. */
     data class StructuralEmpty(val sourceUrl: String, val nextUrl: String) : ImportResult
     data class Failure(val error: ImportError) : ImportResult
 }
@@ -41,6 +41,13 @@ enum class ImportReason {
 }
 
 data class ImportError(val reason: ImportReason, val hint: String, val retryable: Boolean) {
+    val supportsBrowserFallback: Boolean
+        get() = when (reason) {
+            ImportReason.ANTIBOT, ImportReason.HTTP_403, ImportReason.HTTP_401,
+            ImportReason.LOGIN_REQUIRED, ImportReason.EMPTY_CONTENT -> true
+            else -> false
+        }
+
     companion object {
         fun of(reason: ImportReason): ImportError = ImportError(reason, reason.hint(), reason.retryable())
 

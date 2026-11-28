@@ -9,6 +9,7 @@ import android.util.Log
 import com.ozvuchka.app.data.Chapter
 import com.ozvuchka.app.data.ParagraphKind
 import kotlin.concurrent.thread
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -112,10 +113,19 @@ internal val VoiceEngine.isKokoro: Boolean
  * the language, otherwise the narrator of that language (a Russian line in a book whose narrator is
  * English Kokoro goes to the Russian voice).
  */
-internal fun narratorFor(settings: SpeechSettings, language: String, role: SpeechRole): VoiceChoice {
-    val chosen = settings.voiceFor(language, role)
-    if (chosen.speaks(language)) return chosen
+internal fun narratorFor(
+    settings: SpeechSettings,
+    language: String,
+    role: SpeechRole,
+    characterKey: String? = null,
+    characterVoices: Map<String, VoiceChoice> = emptyMap(),
+): VoiceChoice {
     val narrator = settings.voiceFor(language)
+    val dialogue = settings.dialogueFor(language)
+    val chosen = dialogue.voiceFor(role, narrator, characterKey, characterVoices)
+    if (chosen.speaks(language)) return chosen
+    val fallback = dialogue.voiceFor(role, narrator)
+    if (fallback.speaks(language)) return fallback
     if (narrator.speaks(language)) return narrator
     return settings.russianVoice.takeIf { it.speaks(language) } ?: narrator
 }
@@ -140,6 +150,36 @@ internal fun placeWords(
     val end = originalOffset(source, segment.start, segment.end, word.end - 1) + 1
     if (end > start) WordMark(frame, start, end) else null
 }.sortedBy { it.frame }
+
+private val spokenWord = Regex("[\\p{L}\\p{N}][\\p{L}\\p{N}\\p{M}]*(?:[-'’][\\p{L}\\p{N}\\p{M}]+)*")
+private val englishVowelGroups = Regex("[aeiouy]+", RegexOption.IGNORE_CASE)
+
+/** Approximate word starts for engines that return only PCM, distributed over speech before the pause. */
+internal fun estimateWordMarks(segment: SpeechSegment, source: String, samples: Int): List<WordMark> {
+    if (samples <= 0) return emptyList()
+    val text = segment.text
+    val matches = spokenWord.findAll(text).toList()
+    val weights = matches.mapIndexed { index, word ->
+        val vowels = if (segment.language == "en") englishVowelGroups.findAll(word.value).count()
+        else word.value.count { it.lowercaseChar() in "аеёиоуыэюя" }
+        val following = text.substring(word.range.last + 1, matches.getOrNull(index + 1)?.range?.first ?: text.length)
+        val pause = when {
+            following.any { it in ".!?…" } -> 1.25f
+            following.any { it in ",:;—–―" } -> 0.75f
+            else -> 0f
+        }
+        val letters = word.value.count { it.isLetterOrDigit() }
+        max(1, vowels) + 0.18f * (letters - vowels) + pause
+    }
+    val total = weights.sum()
+    var elapsed = 0f
+    val marks = matches.mapIndexed { index, word ->
+        val frame = (elapsed / total * samples).toInt().coerceAtMost(samples - 1)
+        elapsed += weights[index]
+        WordMark(frame, word.range.first, word.range.last + 1)
+    }
+    return placeWords(marks, 0, 1, 1, samples, source, segment)
+}
 
 /** A single sentence for voice previews. */
 internal class SingleSegmentSource(private val segment: SpeechSegment) : SegmentSource {
@@ -194,6 +234,9 @@ internal class NarrationPlayer(
         settings: SpeechSettings,
         stopAtChapterEnd: Boolean = false,
         pronunciations: PronunciationDictionary = PronunciationDictionary.EMPTY,
+        characterVoices: Map<String, VoiceChoice> = emptyMap(),
+        englishCharacterVoices: Map<String, VoiceChoice> = characterVoices,
+        initiallyPaused: Boolean = false,
     ) {
         session?.cancel()
         session = Session(
@@ -202,7 +245,12 @@ internal class NarrationPlayer(
             settings = settings,
             stopAtChapterEnd = stopAtChapterEnd,
             pronunciations = pronunciations,
-        ).also { it.start() }
+            characterVoices = characterVoices,
+            englishCharacterVoices = englishCharacterVoices,
+        ).also {
+            it.paused = initiallyPaused
+            it.start()
+        }
     }
 
     @Synchronized
@@ -271,6 +319,8 @@ internal class NarrationPlayer(
         private val settings: SpeechSettings,
         @Volatile var stopAtChapterEnd: Boolean,
         private val pronunciations: PronunciationDictionary,
+        private val characterVoices: Map<String, VoiceChoice>,
+        private val englishCharacterVoices: Map<String, VoiceChoice>,
     ) {
         @Volatile var cancelled = false
         @Volatile var paused = false
@@ -385,9 +435,16 @@ internal class NarrationPlayer(
         }
 
         private fun render(index: Int, segment: SpeechSegment): Rendered? {
-            var voice = narratorFor(settings, segment.language, segment.role)
-            if (voice.engine.isKokoro && !hub.isAvailable(voice, settings)) voice = fallbackVoice(voice) ?: voice
-            if (voice in brokenVoices) voice = fallbackVoice(voice) ?: voice
+            val castVoices = if (segment.language == "en") englishCharacterVoices else characterVoices
+            val narrator = narratorFor(settings, segment.language, SpeechRole.NARRATOR)
+            var voice = narratorFor(settings, segment.language, segment.role, segment.speakerKey, castVoices)
+            if (!hub.isAvailable(voice, settings)) {
+                voice = narrator.takeIf { it != voice && hub.isAvailable(it, settings) } ?: fallbackVoice(voice) ?: voice
+            }
+            if (voice in brokenVoices) {
+                voice = narrator.takeIf { it != voice && it !in brokenVoices && hub.isAvailable(it, settings) }
+                    ?: fallbackVoice(voice) ?: voice
+            }
             // The reader's pronunciations go in the form each engine understands.
             var rewrite = pronunciations.apply(segment.text, stressStyleFor(voice))
             val prosody = settings.prosodyFor(segment)
@@ -395,10 +452,16 @@ internal class NarrationPlayer(
                 hub.synthesize(voice, rewrite.text, segment.language, settings, prosody, segment.role, segment.tone)
             } catch (error: Exception) {
                 if (cancelled) return null
-                val fallback = fallbackVoice(voice) ?: throw error
+                val fallback = narrator.takeIf { it != voice && it !in brokenVoices && hub.isAvailable(it, settings) }
+                    ?: fallbackVoice(voice) ?: throw error
                 Log.w(TAG, "Voice ${voice.encode()} failed, using ${fallback.encode()}", error)
                 brokenVoices += voice
-                listener.onVoiceFallback(id, "${error.message ?: "Голос недоступен"}. Читает встроенный голос.")
+                val noticeText = if (fallback == narrator) {
+                    "${error.message ?: "Голос персонажа недоступен"}. Читает голос рассказчика."
+                } else {
+                    "${error.message ?: "Голос недоступен"}. Читает встроенный голос."
+                }
+                listener.onVoiceFallback(id, noticeText)
                 voice = fallback
                 rewrite = pronunciations.apply(segment.text, stressStyleFor(fallback))
                 hub.synthesize(fallback, rewrite.text, segment.language, settings, prosody, segment.role, segment.tone)
@@ -413,12 +476,21 @@ internal class NarrationPlayer(
             var words = emptyList<WordMark>()
             if (samples.isNotEmpty()) {
                 // The voice keeps its usual loudness; a shout or a whisper is louder or quieter than that.
-                val gain = loudness.gainFor(voice.encode(), AudioShaping.speechRms(samples, audio.sampleRate)) * prosody.gain
+                val gain = loudness.gainFor(
+                    voice.encode(), AudioShaping.speechRms(samples, audio.sampleRate),
+                    updateAverage = segment.tone == SpeechTone.NEUTRAL,
+                ) * prosody.gain
                 // Played faster than it was rendered, a sound rises in pitch; neural voices keep it at 1.
                 val sourceRate = (audio.sampleRate * audio.speedUp).roundToInt()
                 samples = Resampler.resample(samples, sourceRate, rate)
-                // Presence before the loudness gain: the soft limiter then sees the signal the listener hears.
-                NarratorEq.apply(samples, rate)
+                if (voice.engine != VoiceEngine.SYSTEM && settings.emotions != EmotionLevel.OFF &&
+                    abs(prosody.pitch - 1f) >= 0.01f) {
+                    samples = PitchShifter.shift(samples, rate, prosody.pitch)
+                }
+                if (settings.emotions != EmotionLevel.OFF) {
+                    EmotionFilter.apply(samples, rate, segment.tone, settings.emotions.strength)
+                }
+                NarratorEq.apply(samples, rate, settings.audioProfile)
                 AudioShaping.applyGain(samples, gain)
                 AudioShaping.fadeEdges(samples, rate)
                 if (audio.words.isNotEmpty()) {
@@ -427,9 +499,12 @@ internal class NarrationPlayer(
                         WordMark(word.frame, range.first, range.last + 1)
                     }
                     words = placeWords(spokenWords, bounds.first, sourceRate, rate, samples.size, source.sourceText(segment), segment)
+                } else {
+                    words = estimateWordMarks(segment, source.sourceText(segment), samples.size)
                 }
             }
-            val pauseMs = segment.pause.baseMs * settings.pauseScale / settings.speed.coerceAtLeast(0.5f)
+            val pauseMs = segment.pause.baseMs * settings.pauseScale /
+                settings.speed.coerceAtLeast(0.5f) * segment.tone.pauseMultiplier(settings.emotions.strength)
             val pauseFrames = (rate * pauseMs / 1000f).toInt()
             val output = FloatArray(samples.size + pauseFrames)
             System.arraycopy(samples, 0, output, 0, samples.size)

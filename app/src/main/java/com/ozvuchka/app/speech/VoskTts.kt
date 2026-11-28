@@ -74,8 +74,14 @@ internal class VoskTts(
         val dictionary = VoskDictionary.open(dictionaryFile, index)
         val tokenizer = File(directory, "vocab.txt").useLines { BertWordPiece.load(it.toList().asSequence()) }
         frontend = VoskFrontend(ids, tokenizer, dictionary::find, stressFallback)
-        bert = env.createSession(bertModel(directory).path, options())
-        acoustic = createAcoustic(acousticModel(directory))
+        val loadedBert = options().use { env.createSession(bertModel(directory).path, it) }
+        try {
+            acoustic = createAcoustic(acousticModel(directory))
+            bert = loadedBert
+        } catch (error: Throwable) {
+            runCatching { loadedBert.close() }
+            throw error
+        }
     }
 
     /**
@@ -90,7 +96,7 @@ internal class VoskTts(
         val stamp = File(model.path + ".ort.stamp")
         if (OrtCache.isValid(model, cache, stamp)) {
             try {
-                return env.createSession(cache.path, options())
+                return options().use { env.createSession(cache.path, it) }
             } catch (error: Exception) {
                 android.util.Log.w("VoskTts", "optimized graph is not usable, loading the model", error)
                 OrtCache.forget(cache, stamp)
@@ -101,13 +107,13 @@ internal class VoskTts(
         }
         if (isPrepared(model)) {
             try {
-                return env.createSession(model.path, options(cache)).also { OrtCache.remember(model, stamp) }
+                return options(cache).use { env.createSession(model.path, it) }.also { OrtCache.remember(model, stamp) }
             } catch (error: Exception) {
                 android.util.Log.w("VoskTts", "optimized graph not written, loading the model again", error)
                 cache.delete()
             }
         }
-        return env.createSession(model.path, options())
+        return options().use { env.createSession(model.path, it) }
     }
 
     private fun options(cache: File? = null): OrtSession.SessionOptions = OrtSession.SessionOptions().apply {

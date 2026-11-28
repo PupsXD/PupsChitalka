@@ -178,4 +178,29 @@ class ToneTest {
         val frequency = crossings / (raised.size / rate.toDouble())
         assertEquals(216.0, frequency, 2.0)
     }
+
+    @Test
+    fun shoutingDistinguishesWordsFromAcronyms() {
+        assertEquals(EXCLAIM, sentenceTone("Я еду в США!", goesOn = false))
+        assertEquals(EXCLAIM, sentenceTone("We called NASA!", goesOn = false))
+        assertEquals(ANGRY, sentenceTone("«НЕТ!»", goesOn = false))
+        assertEquals(ANGRY, sentenceTone("Я сказал НЕТ!", goesOn = false))
+        assertEquals(ANGRY, sentenceTone("СЕЙЧАС уходи!", goesOn = false))
+        assertEquals(ANGRY, sentenceTone("СТОЙ.", goesOn = false))
+    }
+
+    @Test
+    fun thoughtCuesAndPausesHaveTheirOwnProsody() {
+        assertEquals(SpeechTone.THOUGHT, toneOf("— Неужели, — подумала она."))
+        assertEquals(SpeechTone.THOUGHT, toneOf("— Неужели. — У неё промелькнула мысль."))
+        assertEquals(SpeechTone.THOUGHT, toneOf("— Пора идти, — мысленно повторила она."))
+        assertEquals(SpeechTone.THOUGHT, toneOf("“Where can it be?” Mary wondered."))
+        assertEquals(SpeechTone.THOUGHT, toneOf("“That must be him,” he mused."))
+        assertEquals(1.18f, SpeechTone.THOUGHT.pauseMultiplier(1f), 0.0001f)
+        assertEquals(1.09f, SpeechTone.WHISPER.pauseMultiplier(0.5f), 0.0001f)
+        assertEquals(0.82f, ANGRY.pauseMultiplier(1f), 0.0001f)
+        assertEquals(0.91f, EXCLAIM.pauseMultiplier(0.5f), 0.0001f)
+        assertEquals(1f, ANGRY.pauseMultiplier(0f), 0.0001f)
+        assertEquals(1f, NEUTRAL.pauseMultiplier(1f), 0.0001f)
+    }
 }

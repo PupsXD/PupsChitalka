@@ -205,6 +205,29 @@ object SpeechModels {
 
     fun directory(context: Context, model: SpeechModel): File = File(root(context), model.directoryName)
 
+    fun requiredFreeBytes(model: SpeechModel, upgrade: Boolean = false): Long {
+        val megabytes = when (model) {
+            SpeechModel.VOSK -> if (upgrade) 500L else 2_400L
+            SpeechModel.SUPERTONIC_FULL -> 900L
+            SpeechModel.KOKORO_FULL -> 800L
+            SpeechModel.KOKORO_RU, SpeechModel.KOKORO_RU_DIMA -> 750L
+            SpeechModel.SUPERTONIC, SpeechModel.KOKORO -> 350L
+        }
+        return megabytes * 1024 * 1024
+    }
+
+    fun installedSizeBytes(context: Context, model: SpeechModel): Long =
+        directory(context, model).walkTopDown().filter { it.isFile }.sumOf { it.length() }
+
+    private fun checkFreeSpace(root: File, model: SpeechModel, upgrade: Boolean = false) {
+        val required = requiredFreeBytes(model, upgrade)
+        val available = runCatching { android.os.StatFs(root.path).availableBytes }.getOrNull() ?: return
+        check(available >= required) {
+            val mb = 1024 * 1024
+            "Недостаточно места: требуется ${required / mb} МБ, доступно ${available / mb} МБ"
+        }
+    }
+
     fun isInstalled(context: Context, model: SpeechModel): Boolean {
         val directory = directory(context, model)
         return model.requiredFiles.all { File(directory, it).let { file -> file.isFile && file.length() > 0 } } &&
@@ -316,6 +339,7 @@ object SpeechModels {
         if (isBusy(model)) return false
         val directory = directory(context, model)
         val deleted = deleteOwned(root(context), directory)
+        SynthesisHub.shared(context).invalidateModel(model)
         File(root(context), "${model.directoryName}.part").delete()
         File(root(context), "${model.directoryName}.prepared").delete()
         mutableStates.value = mutableStates.value - model
@@ -348,6 +372,7 @@ object SpeechModels {
         activeModel = model
         val root = root(context)
         check(root.isDirectory || root.mkdirs()) { "Не удалось создать каталог моделей" }
+        checkFreeSpace(root, model)
         val target = directory(context, model)
         val staging = File(root, "${model.directoryName}.installing")
         if (staging.exists()) check(deleteOwned(root, staging)) { "Не удалось очистить временные файлы" }
@@ -549,6 +574,7 @@ object SpeechModels {
         val prepared = (model.source as? ModelSource.Zip)?.prepared
             ?: error("у ${model.title} нет ускоренного графа")
         val root = root(context)
+        checkFreeSpace(root, model, upgrade = true)
         val target = directory(context, model)
         val download = File(root, "${model.directoryName}.prepared")
         try {
@@ -593,6 +619,7 @@ object SpeechModels {
         } finally {
             download.delete()
         }
+        SynthesisHub.shared(context).invalidateModel(model)
     }
 
     /** The style packs joined, the vocabulary and the ONNX metadata sherpa-onnx expects. */

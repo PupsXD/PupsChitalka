@@ -78,6 +78,7 @@ internal data class Clue(
     val weak: Boolean = false,
     /** «Артём не двинулся с места»: this person did not react — whoever expected their answer goes on. */
     val still: Boolean = false,
+    val firstPerson: Boolean = false,
 ) {
     val tells: Boolean get() = gender != null || name != null || anonymous
 }
@@ -476,11 +477,19 @@ private val ABOUT_SOMEONE_ELSE = RELATIVE + setOf("что", "чтобы", "че�
 
 /** Verbs of speaking: the speaker is whoever does them. */
 private val SPEAKING_STEMS = listOf(
-    "сказ", "говор", "спрос", "вопрос", "ответ", "отвеч", "крикн", "крич", "произн", "прошепт", "шепн", "шепта", "воскликн",
+    "сказ", "говор", "спрос", "вопрос", "ответ", "отвеч", "крикн", "крич", "закрич", "произн", "прошепт", "шепн", "шепта", "воскликн",
     "бормот", "пробормот", "позва", "окликн", "отозва", "добав", "продолж", "повтор", "выдохн", "рявкн", "прорыч",
     "взмол", "попрос", "объясн", "заяв", "усмехн", "фыркн", "выпал", "пискн", "буркн", "огрызн", "возраз",
     "перебил", "прервал", "вздохн", "молв", "пропел", "протянул", "заговор", "проговор",
 )
+
+/** Whether an author span begins with the speaker's attribution, rather than a later action. */
+internal fun hasSpeakingCue(text: String, language: String): Boolean =
+    words(sentencesOf(text).firstOrNull().orEmpty()).take(5).takeWhile { !it.afterPunctuation }.any { word ->
+        if (language == "en") word.key in SPEECH_EN || word.key in setOf("asked", "thought", "wondered", "mused")
+        else pastGender(word.key) != null && (SPEAKING_STEMS.any { word.key.startsWith(it) } ||
+            word.key.startsWith("подумал"))
+    }
 
 /** The sentences of a text, split after «.», «!», «?» and «…» followed by a space. */
 internal fun sentencesOf(text: String): List<String> {
@@ -558,6 +567,7 @@ private fun russianSubject(words: List<Word>, cast: Cast, attribution: Boolean):
     // Someone named before the verb: a pronoun, a noun for a person or a name.
     var subjectGender: SpeechRole? = null
     var subject = false
+    var firstPerson = false
     // «голос дрогнул»: the next verb agrees with the voice, not with the speaker.
     var voice = false
     var sound = false
@@ -625,7 +635,10 @@ private fun russianSubject(words: List<Word>, cast: Cast, attribution: Boolean):
                 if (subjectGender == null) subjectGender = if (key == "тот") SpeechRole.MALE else SpeechRole.FEMALE
                 subject = true
             }
-            key == "я" -> subject = true
+            key == "я" && !subject -> {
+                subject = true
+                firstPerson = true
+            }
             key == "мы" || key == "они" || key == "оба" || key == "обе" -> if (!subject) return null
             key in PERSONS && !(word.capital && !word.opensSentence) -> {
                 if (subjectGender == null) {
@@ -665,6 +678,9 @@ private fun russianSubject(words: List<Word>, cast: Cast, attribution: Boolean):
                         var ahead = index + 1
                         while (ahead < words.size && !words[ahead].afterPunctuation && words[ahead].key in OBJECT_PRONOUNS) ahead++
                         val following = words.getOrNull(ahead)?.takeIf { !it.afterPunctuation }
+                        if (firstPerson || !subject && following?.key == "я") {
+                            return Clue(gender, firstPerson = true)
+                        }
                         val followingName = following?.let { nameAt(words, ahead, cast, COMMON_RU) }.orEmpty()
                         val followingSubject = followingName.isNotEmpty() || following?.key in PERSONS ||
                             following?.key == "он" || following?.key == "она"
@@ -716,6 +732,7 @@ private fun russianSubject(words: List<Word>, cast: Cast, attribution: Boolean):
         }
         index++
     }
+    if (firstPerson && cast.protagonistGender != null) return Clue(cast.protagonistGender, firstPerson = true)
     if (subjectGender != null) return Clue(subjectGender, name ?: personNoun)
     name?.let { return Clue(cast.genderOf(it), it) }
     // «— Ты пришла? — донеслось из кухни»: a voice from somewhere, nobody we can place.
@@ -798,6 +815,14 @@ private fun englishSubject(words: List<Word>, cast: Cast, attribution: Boolean):
 }
 
 // ---------------------------------------------------------------- the line itself
+
+/** Votes from first-person predicates in the author's prose. */
+internal fun firstPersonNarrationGenders(text: String): List<SpeechRole> {
+    val tokens = words(withoutQuotes(text))
+    return tokens.indices.mapNotNull { index ->
+        if (tokens[index].key == "я") predicateGender(tokens, index + 1) else null
+    }
+}
 
 /**
  * The speaker's gender from their own words: «я пришла», «я уже всё сделал», «я рада», «я сама»,

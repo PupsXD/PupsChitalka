@@ -33,31 +33,43 @@ internal class VoskFrontend(
     fun prepare(text: String): Prepared {
         val clean = sanitize(text)
         val tokens = tokenizer.encode(clean.replace("+", ""))
-        val wordTokens = tokens.indices.filter { i ->
-            val token = tokens[i].text
-            token[0] != '#' && token[0] !in "-,.?!;:\""
-        }.toIntArray()
-        val (phonemes, rows) = multistream(clean)
-        val lastRow = (wordTokens.size - 1).coerceAtLeast(0)
+        val wordTokens = ArrayList<Int>()
+        wordTokens += 0
+        // The tokenizer sees the original spelling without stress marks. g2p sees the same
+        // characters, with a space before a dash moved after it. Neither moves any letters.
+        val strippedOffsets = IntArray(clean.length + 1)
+        for (index in clean.indices) {
+            strippedOffsets[index + 1] = strippedOffsets[index] + if (clean[index] == '+') 0 else 1
+        }
+        var token = 1
+        val (phonemes, rows) = multistream(clean) { start ->
+            val offset = strippedOffsets[start]
+            while (token < tokens.lastIndex && tokens[token].start < offset) token++
+            wordTokens += token
+        }
+        wordTokens += tokens.lastIndex
         return Prepared(
             tokenIds = LongArray(tokens.size) { tokens[it].id.toLong() },
-            wordTokens = wordTokens,
+            wordTokens = wordTokens.toIntArray(),
             phonemes = phonemes,
-            bertRows = IntArray(rows.size) { rows[it].coerceAtMost(lastRow) },
+            bertRows = rows,
         )
     }
 
     private class Phone(val symbol: String, val punctuation: List<String>, val inQuote: Int, val word: Int)
 
-    private fun multistream(text: String): Pair<Array<IntArray>, IntArray> {
+    private fun multistream(text: String, onWord: (Int) -> Unit): Pair<Array<IntArray>, IntArray> {
         val phones = ArrayList<Phone>()
         phones += Phone("^", emptyList(), 0, 0)
         var inQuote = 0
         var punctuation = ArrayList<String>()
         var word = 1
+        var offset = 0
         for (piece in split(text.replace(" -", "- ").lowercase())) {
+            val start = offset
+            offset += piece.length
             when {
-                piece.isEmpty() -> Unit
+                piece.isEmpty() || piece.all { it == '+' } -> Unit
                 piece == "\"" -> inQuote = 1 - inQuote
                 piece == "- " || piece == "-" -> punctuation += "-"
                 piece != " " && startsWithSeparator(piece) -> punctuation += piece
@@ -68,12 +80,10 @@ internal class VoskFrontend(
                 else -> {
                     // The model's dictionary knows how its words sound; only a word it lacks takes the
                     // reader's stress, so a guess never overrides a pronunciation the model gets right.
-                    val known = lookup(piece)
-                    val spoken = when {
-                        known != null -> known
-                        '+' in piece -> convert(piece) // the reader marked the stress already
-                        else -> convert(stressFallback(piece) ?: piece)
-                    }
+                    val first = piece.indexOfFirst { it.isLetter() }
+                    onWord(start + first.coerceAtLeast(0))
+                    val spoken = if ('+' in piece) convert(piece)
+                        else lookup(piece) ?: convert(stressFallback(piece) ?: piece)
                     for (symbol in spoken.split(' ').filter { it.isNotEmpty() }) phones += Phone(symbol, emptyList(), inQuote, word)
                     punctuation = ArrayList()
                     word++
@@ -134,7 +144,7 @@ internal class VoskFrontend(
         }
 
         private val QUOTES = Regex("[«»„“”]")
-        private val DASHES = Regex("[–—‒]")
+        private val DASHES = Regex("[–—‒―]")
         private val APOSTROPHES = Regex("[’`]")
         private val UNKNOWN = Regex("""[^А-Яа-яЁёA-Za-zÄÖäö'+ ,.?!;:"()\-]""")
         private val SPACES = Regex(" +")
@@ -200,14 +210,16 @@ internal class VoskFrontend(
  * split, every punctuation mark a token of its own, greedy longest WordPiece match, [CLS] … [SEP].
  */
 internal class BertWordPiece(private val vocab: Map<String, Int>) {
-    class Token(val text: String, val id: Int)
+    class Token(val text: String, val id: Int, val start: Int = -1)
+
+    private class PreToken(val text: String, val start: Int)
 
     private val unknown = vocab.getValue("[UNK]")
 
     fun encode(text: String): List<Token> {
         val tokens = ArrayList<Token>()
         tokens += Token("[CLS]", vocab.getValue("[CLS]"))
-        for (word in preTokenize(clean(text))) tokens += wordPieces(word)
+        for (word in preTokenize(clean(text))) tokens += wordPieces(word.text, word.start)
         tokens += Token("[SEP]", vocab.getValue("[SEP]"))
         return tokens
     }
@@ -223,29 +235,33 @@ internal class BertWordPiece(private val vocab: Map<String, Int>) {
         }
     }
 
-    private fun preTokenize(text: String): List<String> {
-        val words = ArrayList<String>()
+    private fun preTokenize(text: String): List<PreToken> {
+        val words = ArrayList<PreToken>()
         val current = StringBuilder()
+        var start = 0
         fun flush() {
-            if (current.isNotEmpty()) words += current.toString()
+            if (current.isNotEmpty()) words += PreToken(current.toString(), start)
             current.clear()
         }
-        for (c in text) {
+        for ((index, c) in text.withIndex()) {
             when {
                 c == ' ' -> flush()
                 isPunctuation(c) -> {
                     flush()
-                    words += c.toString()
+                    words += PreToken(c.toString(), index)
                 }
-                else -> current.append(c)
+                else -> {
+                    if (current.isEmpty()) start = index
+                    current.append(c)
+                }
             }
         }
         flush()
         return words
     }
 
-    private fun wordPieces(word: String): List<Token> {
-        if (word.length > 100) return listOf(Token("[UNK]", unknown))
+    private fun wordPieces(word: String, offset: Int): List<Token> {
+        if (word.length > 100) return listOf(Token("[UNK]", unknown, offset))
         val pieces = ArrayList<Token>()
         var start = 0
         while (start < word.length) {
@@ -253,11 +269,11 @@ internal class BertWordPiece(private val vocab: Map<String, Int>) {
             var found: Token? = null
             while (start < end) {
                 val piece = (if (start > 0) "##" else "") + word.substring(start, end)
-                vocab[piece]?.let { found = Token(piece, it) }
+                vocab[piece]?.let { found = Token(piece, it, offset + start) }
                 if (found != null) break
                 end--
             }
-            val token = found ?: return listOf(Token("[UNK]", unknown))
+            val token = found ?: return listOf(Token("[UNK]", unknown, offset))
             pieces += token
             start = end
         }
