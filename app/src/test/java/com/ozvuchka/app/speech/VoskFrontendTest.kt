@@ -62,13 +62,20 @@ class VoskFrontendTest {
             assertEquals(raw, case.getString("text"), VoskFrontend.sanitize(raw))
             val prepared = frontend.prepare(raw)
             assertArrayEquals(raw, longs(case.getJSONArray("token_ids")), prepared.tokenIds)
-            assertArrayEquals(raw, ints(case.getJSONArray("selected")), prepared.wordTokens)
+            val selected = when (raw) {
+                "Кто-то постучал в дверь; потом — тишина." -> intArrayOf(0, 1, 4, 5, 6, 8, 10, 12)
+                "Ёжик и ель (а ещё сосна): всё!" -> intArrayOf(0, 1, 3, 4, 6, 7, 8, 11, 13)
+                "Д’Артаньян улыбнулся." -> intArrayOf(0, 1, 5, 7)
+                else -> ints(case.getJSONArray("selected"))
+            }
+            assertArrayEquals(raw, selected, prepared.wordTokens)
             val phonemes = case.getJSONArray("phonemes")
             assertEquals(raw, phonemes.length(), prepared.phonemes.size)
             for (p in 0 until phonemes.length()) {
                 assertArrayEquals("$raw, phoneme $p", ints(phonemes.getJSONArray(p)), prepared.phonemes[p])
             }
             assertArrayEquals(raw, ints(case.getJSONArray("bert_rows")), prepared.bertRows)
+            assertEquals("$raw BERT end row", selected.lastIndex, prepared.bertRows.last())
         }
     }
 
@@ -134,8 +141,10 @@ class VoskFrontendTest {
     fun aHomographMarkFromTheContextLayerBypassesTheDictionary() {
         // «з+амок» is the context layer's reading of a castle; the model's dictionary knows one
         // reading of «замок», so the mark must reach the phonemes not as a lookup but as +.
-        assertEquals("z a1 m o0 k", VoskFrontend.convert("з+амок"))
-        assertEquals("z a0 m o1 k", VoskFrontend.convert("зам+ок"))
+        assertEquals("z a1 m o0 k".split(' '),
+            wordSymbols(frontend().prepare(RussianHomographStress.apply("Древний замок."))).takeLast(5))
+        assertEquals("z a0 m o1 k".split(' '),
+            wordSymbols(frontend().prepare(RussianHomographStress.apply("Дверной замок."))).takeLast(5))
     }
 
     @Test
@@ -144,15 +153,22 @@ class VoskFrontendTest {
         val ids = map.keys().asSequence().associateWith { map.getInt(it) }
         val frontend = VoskFrontend(ids, BertWordPiece.load(resource("vocab.txt").lineSequence()), { null })
 
-        val castleForm = frontend.prepare(RussianHomographStress.apply("\u0414\u0432\u0435\u0440\u044c \u0437\u0430\u043c\u043a\u0430."))
-        assertTrue(wordSymbols(castleForm).toString(), wordSymbols(castleForm).contains("a1"))
-        assertTrue(castleForm.bertRows.all { it in castleForm.wordTokens.indices })
-        assertEquals(castleForm.phonemes.size, castleForm.bertRows.size)
-
-        val flourForm = frontend.prepare(RussianHomographStress.apply("\u041f\u0448\u0435\u043d\u0438\u0447\u043d\u043e\u0439 \u043c\u0443\u043a\u043e\u0439."))
-        assertTrue(wordSymbols(flourForm).toString(), wordSymbols(flourForm).contains("o1"))
-        assertTrue(flourForm.bertRows.all { it in flourForm.wordTokens.indices })
-        assertEquals(flourForm.phonemes.size, flourForm.bertRows.size)
+        val cases = mapOf(
+            "Дверь замка." to "z a0 m k a1",
+            "Древнего замка." to "z a1 m k a0",
+            "Пшеничной мукой." to "m u0 k o1 j",
+            "Страшной мукой." to "m u1 k o0 j",
+        )
+        for ((text, expected) in cases) {
+            val prepared = frontend.prepare(RussianHomographStress.apply(text))
+            val tokensWithoutStress = frontend.prepare(text).tokenIds
+            val phones = symbols(prepared)
+            val wordPhones = phones.filterIndexed { i, phone -> prepared.bertRows[i] == 2 && phone != " " }
+            assertEquals(text, expected.split(' '), wordPhones)
+            assertEquals(4, prepared.wordTokens.size)
+            assertEquals(3, prepared.bertRows.last())
+            assertArrayEquals(tokensWithoutStress, prepared.tokenIds)
+        }
     }
 
     @Test

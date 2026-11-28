@@ -22,7 +22,7 @@ enum class SpeechTone(private val rate: Float, private val pitch: Float, private
     EXCLAIM(1.05f, 1.04f, 2f),
 
     /** «рявкнул», «закричала», «зло», «Стоять!!», «НЕТ!». */
-    ANGRY(1.1f, 1.07f, 5f),
+    ANGRY(1.1f, 1.07f, 3.2f),
 
     /** «процедил сквозь зубы», «прошипела», «холодно», «насмешливо», «проворчал». */
     COLD(0.9f, 0.94f, -1f),
@@ -50,6 +50,8 @@ enum class SpeechTone(private val rate: Float, private val pitch: Float, private
 
     /** «удивлённо», «Что?!». */
     SURPRISE(1f, 1.09f, 1.5f),
+
+    THOUGHT(0.94f, 0.98f, -3.5f),
     ;
 
     /** This tone at [strength]: 0 is plain reading, 1 the full tone. */
@@ -63,15 +65,37 @@ enum class SpeechTone(private val rate: Float, private val pitch: Float, private
     }
 }
 
+fun SpeechTone.pauseMultiplier(strength: Float): Float {
+    if (strength <= 0f) return 1f
+    val change = when (this) {
+        SpeechTone.ANGRY, SpeechTone.FEAR, SpeechTone.EXCLAIM -> -0.18f
+        SpeechTone.UNSURE, SpeechTone.SAD, SpeechTone.THOUGHT, SpeechTone.WHISPER -> 0.18f
+        else -> 0f
+    }
+    return 1f + change * strength
+}
+
 /**
  * The tone of each part of a paragraph cut by [dialogueParts]: for a character's line, what the
  * author's words next to it say about how it is said — «— Уходи, — прошептала она», «Сюэ Ян
  * рассмеялся. — Даочжан!»; null for the author's words and for a line they say nothing about.
  */
-internal fun lineTones(paragraph: String, parts: List<VoicePart>, language: String): List<SpeechTone?> =
-    parts.indices.map { index -> if (parts[index].speech) lineTone(paragraph, parts, index, language) else null }
+internal fun lineTones(
+    paragraph: String,
+    parts: List<VoicePart>,
+    language: String,
+    assignments: List<SpeakerAssignment> = emptyList(),
+): List<SpeechTone?> = parts.indices.map { index ->
+    if (parts[index].speech) lineTone(paragraph, parts, index, language, assignments) else null
+}
 
-private fun lineTone(paragraph: String, parts: List<VoicePart>, index: Int, language: String): SpeechTone? {
+private fun lineTone(
+    paragraph: String,
+    parts: List<VoicePart>,
+    index: Int,
+    language: String,
+    assignments: List<SpeakerAssignment>,
+): SpeechTone? {
     val manner = if (language == "en") ENGLISH_MANNER else RUSSIAN_MANNER
     // The author's words right after the line: «— Уходи, — прошептала она», «— Стой! — Лань Чжань крикнул».
     parts.getOrNull(index + 1)?.takeIf { !it.speech }?.let { author ->
@@ -88,6 +112,9 @@ private fun lineTone(paragraph: String, parts: List<VoicePart>, index: Int, lang
     // on the same way — unless the speaker did something else in between: «— Разговорчики! — прикрикнула
     // Карина и повернулась к участковому. — Давайте я вам лёд принесу».
     val previous = parts.getOrNull(index - 2)?.takeIf { it.speech }
+    val oldKey = assignments.getOrNull(index - 2)?.characterKey
+    val newKey = assignments.getOrNull(index)?.characterKey
+    if (previous != null && oldKey != null && newKey != null && oldKey != newKey && !text.endsWith(':')) return null
     if (previous != null && attributes(paragraph, previous, author) && sentencesOf(text).size == 1) {
         val words = words(text)
         if (words.count { isFiniteVerb(it.key, language) } <= 1) return manner.find(words, firstClause(words))?.tone
@@ -119,12 +146,9 @@ private const val LEAD_IN_WORDS = 6
  */
 internal fun sentenceTone(sentence: String, goesOn: Boolean): SpeechTone? {
     val text = sentence.trim()
+    if (SHOUTING.containsMatchIn(text) || hasShoutedWord(text)) return SpeechTone.ANGRY
     if ('!' in text) {
-        return when {
-            SHOUTING.containsMatchIn(text) || CAPITALS.containsMatchIn(text) -> SpeechTone.ANGRY
-            STARTLED.containsMatchIn(text) -> SpeechTone.SURPRISE
-            else -> SpeechTone.EXCLAIM
-        }
+        return if (STARTLED.containsMatchIn(text)) SpeechTone.SURPRISE else SpeechTone.EXCLAIM
     }
     val hesitates = STUTTER.containsMatchIn(text) || FILLER.containsMatchIn(text) || BROKEN_OFF.containsMatchIn(text) ||
         goesOn && TRAILING_OFF.containsMatchIn(text)
@@ -132,7 +156,19 @@ internal fun sentenceTone(sentence: String, goesOn: Boolean): SpeechTone? {
 }
 
 private val SHOUTING = Regex("!\\s*!")
-private val CAPITALS = Regex("(?<![\\p{L}-])\\p{Lu}{3,}(?![\\p{L}-])")
+private val CAPITALS = Regex("(?<![\\p{L}-])\\p{Lu}{2,}(?![\\p{L}-])")
+private val ACRONYMS = setOf(
+    "США", "СССР", "КГБ", "ФСБ", "МВД", "ЦРУ", "ФБР", "ООН", "ЕС", "РФ", "МИД", "МГУ",
+    "ДНК", "НЛО", "СМИ", "СМС", "USA", "FBI", "CIA", "NASA", "CEO", "VIP", "PDF", "USB",
+    "GPS", "HTML", "HTTP",
+)
+
+private fun hasShoutedWord(text: String): Boolean = CAPITALS.findAll(text).any { match ->
+    match.value !in ACRONYMS && (match.value.length >= 4 ||
+        text.substring(match.range.last + 1).trimStart().startsWith('!') ||
+        text.count { it.isLetter() } == match.value.length)
+}
+
 private val STARTLED = Regex("\\?\\s*!|!\\s*\\?")
 /** «П-простите», «Н-нет», «W-what»: a consonant said twice. */
 private val STUTTER = Regex("(?iu)(?<![\\p{L}-])([бвгджзйклмнпрстфхцчшщbcdfghjklmnpqrstvwxz]{1,2})-\\1")
@@ -181,7 +217,7 @@ private class MannerTable(
                 matches(key, first) && (index + 1..minOf(index + 3, range.last)).any { matches(words[it].key, second) }
             }
             if (pair != null) {
-                if (!blocked) return Cue(pair.third, speaks = false, position = index)
+                if (!blocked) return Cue(pair.third, speaks = pair.third == SpeechTone.THOUGHT, position = index)
                 continue
             }
             val found = exact[key] ?: stems.firstOrNull { key.startsWith(it.first) }?.let { it.second to it.third } ?: continue
@@ -232,6 +268,7 @@ private val VOICE_WORDS = setOf(
 
 private val RUSSIAN_MANNER = MannerTable(
     rows = listOf(
+        Triple(SpeechTone.THOUGHT, "подумал*", "мысленно"),
         Triple(
             SpeechTone.ANGRY,
             "крикн* выкрикн* закрич* накрич* прокрич* раскрич* прикрикн* покрикив* крича* кричи* заор* проор* наор* " +
@@ -298,6 +335,10 @@ private val RUSSIAN_MANNER = MannerTable(
         ),
     ),
     pairs = listOf(
+        Triple("промелькнул*", "мысл*", SpeechTone.THOUGHT),
+        Triple("мелькнул*", "мысл*", SpeechTone.THOUGHT),
+        Triple("мысл*", "промелькнул*", SpeechTone.THOUGHT),
+        Triple("мысл*", "мелькнул*", SpeechTone.THOUGHT),
         Triple("сквозь", "зуб*", SpeechTone.COLD),
         Triple("сквозь", "слез*", SpeechTone.SAD),
         Triple("тяжело", "вздох*", SpeechTone.SAD),
@@ -315,6 +356,7 @@ private val RUSSIAN_MANNER = MannerTable(
 
 private val ENGLISH_MANNER = MannerTable(
     rows = listOf(
+        Triple(SpeechTone.THOUGHT, "thought wondered mused", ""),
         Triple(
             SpeechTone.ANGRY,
             "shouted shouting shouts yelled yelling yells screamed screaming screams roared bellowed snarled growled " +

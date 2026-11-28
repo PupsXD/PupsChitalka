@@ -25,6 +25,8 @@ data class SpeechSegment(
     val role: SpeechRole = SpeechRole.NARRATOR,
     /** How a character's line is said; the narrator's words are always [SpeechTone.NEUTRAL]. */
     val tone: SpeechTone = SpeechTone.NEUTRAL,
+    val speakerKey: String? = null,
+    val speakerName: String? = null,
 )
 
 /** Who says a segment: the narrator, or a character whose gender may be known from the attribution. */
@@ -35,6 +37,7 @@ enum class SegmentPause(val baseMs: Int) {
     CLAUSE(90),
     /** Between a character's line and the author's words inside one paragraph. */
     TURN(150),
+    DIALOGUE_TURN(300),
     SENTENCE(320),
     PARAGRAPH(620),
     TITLE(900),
@@ -72,6 +75,7 @@ internal fun splitForSpeech(text: String, language: String, maxChars: Int = 260)
         boundary = iterator.next()
     }
     dialogueTurn.findAll(text).forEach { boundaries += it.range.last + 1 }
+    numberedSentence.findAll(text).forEach { boundaries += it.range.last + 1 }
     // An initial, an abbreviation or a date is not the end of a sentence, whatever the iterator
     // makes of its dot: cutting there would read «А.» and «С. Пушкин» as two phrases.
     val sentenceBounds = boundaries.filterNot { splitsAbbreviation(text, it) }.toList()
@@ -101,7 +105,9 @@ internal fun splitForSpeech(text: String, language: String, maxChars: Int = 260)
     return chunks
 }
 
-private val dialogueTurn = Regex("(?<=[.!?…][»”\"]?)\\s+(?=[—–]\\s*\\p{Lu})")
+private val dialogueTurn = Regex("(?<=[.!?…][»”\"]?)\\s+(?=[—–―]\\s*\\p{Lu})")
+
+private val numberedSentence = Regex("(?<=\\.)[\\s\\p{Z}]+(?=\\d)")
 
 /** Abbreviations whose dot is part of the word, never the end of a sentence. */
 private val abbreviations = setOf(
@@ -122,14 +128,12 @@ private fun splitsAbbreviation(text: String, boundary: Int): Boolean {
     if (dot <= 0 || text[dot] != '.') return false
     var next = boundary
     while (next < text.length && text[next].isBoundarySpace()) next++
-    if (next < text.length && text[next].isDigit()) return true
+    if (text.getOrNull(dot + 1)?.isDigit() == true) return true
     var start = dot
     while (start > 0 && text[start - 1].isLetter()) start--
     val word = text.substring(start, dot)
-    if (word.isEmpty() || word.length > 3) return false
-    // «А.» and «АБ.» are initials, whatever case the book uses.
-    if (word.all { it.isUpperCase() }) return true
-    return word.lowercase(Locale.ROOT) in abbreviations
+    if (word.length == 1 && word[0].isUpperCase()) return text.getOrNull(next)?.isUpperCase() == true
+    return word.any { it.isLowerCase() } && word.lowercase(Locale.ROOT) in abbreviations
 }
 
 /** A non-breaking space separates sentences in a book as a plain one does. */
@@ -209,8 +213,9 @@ fun chapterSegments(
         )
     }
     val speakers = SpeakerTracker(cast)
-    paragraphs.forEachIndexed { paragraphIndex, paragraph ->
-        if (paragraph.isBlank()) return@forEachIndexed
+    val nonBlank = paragraphs.indices.filter { paragraphs[it].isNotBlank() }
+    nonBlank.forEachIndexed { indexInChapter, paragraphIndex ->
+        val paragraph = paragraphs[paragraphIndex]
         val paragraphLanguage = detectSpeechLanguage(paragraph, chapterLanguage)
         // A table row is read cell by cell, with a short pause between the cells.
         if ('\t' in paragraph) {
@@ -235,18 +240,24 @@ fun chapterSegments(
             return@forEachIndexed
         }
         val heading = paragraphIndex in headings
-        val parts = if (splitDialogue && !heading) dialogueParts(paragraph, paragraphLanguage) else null
-        val roles = parts?.let { speakers.rolesFor(paragraph, it, paragraphLanguage) }
+        val structure = if (heading) null else dialogueParts(paragraph, paragraphLanguage)
+        val parts = structure.takeIf { splitDialogue }
+        val assignments = parts?.let { speakers.assignmentsFor(paragraph, it, paragraphLanguage) }
             ?: run {
                 if (splitDialogue) {
                     if (heading) speakers.sceneBreak() else speakers.narration(paragraph, paragraphLanguage)
                 }
                 null
             }
-        val tones = parts?.let { lineTones(paragraph, it, paragraphLanguage) }
+        val tones = parts?.let { lineTones(paragraph, it, paragraphLanguage, assignments.orEmpty()) }
         val spans = parts ?: listOf(VoicePart(0, paragraph.length, speech = false))
+        val rapidTurn = structure?.lastOrNull()?.speech == true && nonBlank.getOrNull(indexInChapter + 1)?.let { nextIndex ->
+            val next = paragraphs[nextIndex]
+            nextIndex !in headings && '\t' !in next &&
+                dialogueParts(next, detectSpeechLanguage(next, chapterLanguage))?.firstOrNull()?.speech == true
+        } == true
         spans.forEachIndexed { partIndex, part ->
-            val role = roles?.getOrNull(partIndex) ?: SpeechRole.NARRATOR
+            val assignment = assignments?.getOrNull(partIndex)
             val chunks = splitForSpeech(paragraph.substring(part.start, part.end), paragraphLanguage, maxChars)
                 .map { SpeechChunk(it.text, it.start + part.start, it.end + part.start) }
             val lastPart = partIndex == spans.lastIndex
@@ -266,13 +277,16 @@ fun chapterSegments(
                     language = detectSpeechLanguage(chunk.text, paragraphLanguage),
                     pause = when {
                         last && lastPart && paragraphIndex in headings -> SegmentPause.TITLE
+                        last && lastPart && rapidTurn -> SegmentPause.DIALOGUE_TURN
                         last && lastPart -> SegmentPause.PARAGRAPH
                         last && attributionNext -> SegmentPause.TURN
                         ending != null && ending in sentenceEnd -> SegmentPause.SENTENCE
                         last -> SegmentPause.TURN
                         else -> SegmentPause.CLAUSE
                     },
-                    role = role,
+                    role = assignment?.role ?: SpeechRole.NARRATOR,
+                    speakerKey = assignment?.characterKey,
+                    speakerName = assignment?.characterName,
                     // The author's words about the line hold for all of it; otherwise each sentence shows its own.
                     tone = if (!part.speech) SpeechTone.NEUTRAL else tones?.getOrNull(partIndex)
                         ?: sentenceTone(chunk.text, goesOn = !last) ?: SpeechTone.NEUTRAL,

@@ -213,4 +213,23 @@ class NarrationLogicTest {
         assertEquals("en-gb", VoiceCatalog.kokoroLanguage(21))
         assertEquals("en-us", VoiceCatalog.kokoroLanguage(3))
     }
+
+    @Test
+    fun estimatedMarksFollowSyllablesAndPointToTheOriginalParagraph() {
+        val paragraph = "— Мы  разговаривали,   да."
+        val chunk = splitForSpeech(paragraph.substring(2), "ru").single()
+        val segment = SpeechSegment(0, 0, chunk.start + 2, chunk.end + 2, chunk.text, "ru", SegmentPause.PARAGRAPH)
+        val marks = estimateWordMarks(segment, paragraph, 24_000)
+        assertEquals(listOf("Мы", "разговаривали", "да"), marks.map { paragraph.substring(it.start, it.end) })
+        assertEquals(0, marks.first().frame)
+        assertTrue(marks[2].frame - marks[1].frame > 3 * marks[1].frame)
+        assertTrue(marks.last().frame in 1 until 24_000)
+
+        val english = "Go, go home."
+        val punctuated = SpeechSegment(0, 0, 0, english.length, english, "en", SegmentPause.SENTENCE)
+        val timed = estimateWordMarks(punctuated, english, 10_000)
+        assertEquals(listOf("Go", "go", "home"), timed.map { english.substring(it.start, it.end) })
+        assertTrue(timed[1].frame > timed[2].frame - timed[1].frame)
+        assertTrue(estimateWordMarks(segment, paragraph, 0).isEmpty())
+    }
 }
