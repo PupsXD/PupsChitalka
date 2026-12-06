@@ -74,6 +74,11 @@ android {
     testOptions { unitTests.isIncludeAndroidResources = true }
 }
 
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    systemProperty("codeshape.capture", System.getProperty("codeshape.capture", "false"))
+    systemProperty("codeshape.outputDir", rootProject.layout.buildDirectory.dir("codeshape-shots").get().asFile.absolutePath)
+}
+
 dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2025.09.00")
     implementation(composeBom)

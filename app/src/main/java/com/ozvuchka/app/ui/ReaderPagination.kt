@@ -56,31 +56,34 @@ internal data class ReaderBlock(
     val codeLineNumber: Int? = null,
     val codeTokens: List<CodeToken> = emptyList(),
     val codeHeading: String? = null,
+    val oversized: Boolean = false,
 )
 
 internal const val SCENE_BREAK = "✦  ✦  ✦"
 
 internal fun codeLineGutterDp(typography: ReaderTypography, lastNumber: Int): Float =
     if (!typography.codeFormat || !typography.codeLineNumbers) 0f
-    else lastNumber.coerceAtLeast(1).toString().length * typography.fontSizeSp * 0.55f + 18f
+    else lastNumber.coerceAtLeast(1).toString().length * typography.fontSizeSp * 0.40f + 10f
 
 internal fun codeShapeTextStyle(typography: ReaderTypography): TextStyle = TextStyle(
     fontFamily = FontFamily.Monospace,
-    fontSize = (typography.fontSizeSp * 0.88f).sp,
-    lineHeight = (typography.fontSizeSp * typography.lineSpacing).sp,
+    fontSize = (typography.fontSizeSp * 0.78f).sp,
+    lineHeight = (typography.fontSizeSp * 0.78f * typography.lineSpacing).sp,
     textAlign = TextAlign.Start,
     hyphens = Hyphens.None,
     lineBreak = LineBreak.Paragraph,
 )
 internal val CodeShapeChromeInset = 48.dp
 internal val CodeShapeLineGap = 3.dp
+private val CodeCardHorizontalInset = 16.dp
+private val CodeCardVerticalInset = 12.dp
 
 internal fun codeShapeTokenColor(kind: CodeTokenKind, theme: ReaderTheme, muted: androidx.compose.ui.graphics.Color): androidx.compose.ui.graphics.Color {
     val palette = when (theme) {
-        ReaderTheme.LIGHT -> intArrayOf(0xFF5B21B6.toInt(), 0xFF9D174D.toInt(), 0xFF92400E.toInt(), 0xFF166534.toInt())
-        ReaderTheme.SEPIA -> intArrayOf(0xFF5B21B6.toInt(), 0xFF9D174D.toInt(), 0xFF92400E.toInt(), 0xFF166534.toInt())
-        ReaderTheme.DARK -> intArrayOf(0xFFB794F6.toInt(), 0xFFF472B6.toInt(), 0xFFF59E0B.toInt(), 0xFF6EE7B7.toInt())
-        ReaderTheme.BLACK -> intArrayOf(0xFFC084FC.toInt(), 0xFFFB7185.toInt(), 0xFFFBBF24.toInt(), 0xFF4ADE80.toInt())
+        ReaderTheme.LIGHT -> intArrayOf(0xFF0369A1.toInt(), 0xFF9D174D.toInt(), 0xFF92400E.toInt(), 0xFF166534.toInt())
+        ReaderTheme.SEPIA -> intArrayOf(0xFF0E7490.toInt(), 0xFF9D174D.toInt(), 0xFF92400E.toInt(), 0xFF166534.toInt())
+        ReaderTheme.DARK -> intArrayOf(0xFF38BDF8.toInt(), 0xFFF472B6.toInt(), 0xFFF59E0B.toInt(), 0xFF6EE7B7.toInt())
+        ReaderTheme.BLACK -> intArrayOf(0xFF22D3EE.toInt(), 0xFFFB7185.toInt(), 0xFFFBBF24.toInt(), 0xFF4ADE80.toInt())
     }
     return when (kind) {
         CodeTokenKind.CONJUNCTION, CodeTokenKind.HEADING_PREFIX -> androidx.compose.ui.graphics.Color(palette[0])
@@ -88,6 +91,7 @@ internal fun codeShapeTokenColor(kind: CodeTokenKind, theme: ReaderTheme, muted:
         CodeTokenKind.NUMBER -> androidx.compose.ui.graphics.Color(palette[2])
         CodeTokenKind.QUOTE -> androidx.compose.ui.graphics.Color(palette[3])
         CodeTokenKind.PARENTHETICAL -> muted
+        CodeTokenKind.TECHNICAL -> androidx.compose.ui.graphics.Color(palette[0])
     }
 }
 
@@ -162,8 +166,8 @@ internal fun readerStyleFor(
         ParagraphKind.SUBHEADING -> plain(1.1f, 1.35f, FontWeight.SemiBold).copy(lineBreak = LineBreak.Heading)
         ParagraphKind.NOTE -> plain(0.88f, typography.lineSpacing)
         ParagraphKind.CAPTION -> plain(0.82f, 1.4f, italic = true)
-        ParagraphKind.TABLE_ROW -> plain(0.8f, 1.35f).copy(hyphens = Hyphens.None)
-        ParagraphKind.TABLE_HEADER -> plain(0.8f, 1.35f, FontWeight.SemiBold).copy(hyphens = Hyphens.None)
+        ParagraphKind.TABLE_ROW -> plain(0.72f, 1.25f).copy(hyphens = Hyphens.None)
+        ParagraphKind.TABLE_HEADER -> plain(0.72f, 1.25f, FontWeight.SemiBold).copy(hyphens = Hyphens.None)
         else -> readerBodyStyle(typography, language, paragraphStart, centered)
     }
 }
@@ -230,10 +234,15 @@ internal fun paginateChapter(
     val constraints = Constraints(maxWidth = width)
     val available = heightPx.coerceAtLeast(1)
     val paragraphGap = ReaderRhythm.paragraphGapPx(typography, density)
-    val formattedParagraphs = if (typography.codeFormat) paragraphs.mapIndexed { index, text ->
-        if (styles[index]?.kind in setOf(ParagraphKind.IMAGE, ParagraphKind.TABLE_ROW, ParagraphKind.TABLE_HEADER)) emptyList()
-        else CodeShapeFormatter.format(text, heading = styles[index]?.kind in setOf(ParagraphKind.HEADING, ParagraphKind.SUBHEADING))
-    } else emptyList()
+    val formattedParagraphs = paragraphs.mapIndexed { index, text ->
+        val kind = styles[index]?.kind
+        when {
+            kind in setOf(ParagraphKind.IMAGE, ParagraphKind.TABLE_ROW, ParagraphKind.TABLE_HEADER, ParagraphKind.CAPTION) -> emptyList()
+            kind == ParagraphKind.CODE || CodeShapeFormatter.isLikelyCodeBlock(text) -> CodeShapeFormatter.formatCodeBlock(text)
+            typography.codeFormat -> CodeShapeFormatter.format(text, heading = kind in setOf(ParagraphKind.HEADING, ParagraphKind.SUBHEADING))
+            else -> emptyList()
+        }
+    }
     val codeTextLineCount = formattedParagraphs.sumOf { it.size }
     val gutterPx = if (typography.codeFormat && typography.codeLineNumbers) with(density) {
         codeLineGutterDp(typography, codeTextLineCount + 2).dp.roundToPx()
@@ -309,7 +318,7 @@ internal fun paginateChapter(
             ParagraphKind.IMAGE -> {
                 if (style.image == null || style.width <= 0 || style.height <= 0) continue
                 // As wide as the column at most; small pictures keep their size.
-                var pictureWidth = minOf(width.toFloat(), style.width * density.density)
+                var pictureWidth = if (typography.codeFormat) width.toFloat() else minOf(width.toFloat(), style.width * density.density)
                 var pictureHeight = pictureWidth * style.height / style.width
                 if (pictureHeight > limit) {
                     pictureWidth *= limit / pictureHeight
@@ -337,7 +346,8 @@ internal fun paginateChapter(
             ParagraphKind.TABLE_ROW, ParagraphKind.TABLE_HEADER -> {
                 val cells = source.split('\t')
                 // Each cell loses its padding and a hairline border to its neighbour.
-                val cellWidth = (width / cells.size.coerceAtLeast(1) - cellHorizontal - hairline).coerceAtLeast(1)
+                val verticalRules = hairline * (cells.size - 1).coerceAtLeast(0)
+                val cellWidth = ((width - verticalRules) / cells.size.coerceAtLeast(1) - cellHorizontal).coerceAtLeast(1)
                 val cellStyle = readerStyleFor(kind, typography, language)
                 val rowHeight = cells.maxOf { cell ->
                     measurer.measure(cell.ifEmpty { " " }, cellStyle, constraints = Constraints(maxWidth = cellWidth)).size.height
@@ -350,7 +360,7 @@ internal fun paginateChapter(
                 val heightOnPage = rowHeight.coerceAtMost(limit)
                 blocks += ReaderBlock(
                     source, paragraphIndex, 0, paragraphStart = true, visibleLength = source.length, maxLines = Int.MAX_VALUE,
-                    gapPx = gap, style = style, widthPx = width, heightPx = heightOnPage,
+                    gapPx = gap, style = style, widthPx = width, heightPx = heightOnPage, oversized = rowHeight > limit,
                 )
                 usedHeight += gap + heightOnPage
                 pageCharacters += source.length
@@ -358,20 +368,24 @@ internal fun paginateChapter(
             else -> {
                 val sceneBreak = source.isBlank() && style == null
                 if (source.isBlank() && !sceneBreak) continue
-                if (typography.codeFormat && !sceneBreak) {
+                if (formattedParagraphs[paragraphIndex].isNotEmpty() && !sceneBreak) {
                     val codeLines = formattedParagraphs[paragraphIndex]
                     for (line in codeLines) {
                         codeLineNumber++
                         val codeStyle = codeShapeTextStyle(typography)
                         val notePadding = if (kind == ParagraphKind.NOTE) noteVertical else 0
+                        val isCodeCard = kind == ParagraphKind.CODE || CodeShapeFormatter.isLikelyCodeBlock(source)
                         val noteInset = if (kind == ParagraphKind.NOTE) noteHorizontal else 0
                         val lineConstraints = Constraints(
-                            maxWidth = (width - gutterPx - noteInset - with(density) { (line.indentLevel * 14).dp.roundToPx() }).coerceAtLeast(1),
+                            maxWidth = (width - gutterPx - noteInset - with(density) { (line.indentLevel * 10).dp.roundToPx() } -
+                                if (isCodeCard) with(density) { CodeCardHorizontalInset.roundToPx() } else 0).coerceAtLeast(1),
                         )
                         var consumed = 0
-                        while (consumed < line.text.length) {
+                        while (consumed < line.text.length || (line.text.isEmpty() && consumed == 0)) {
+                            val cardPadding = if (isCodeCard && (blocks.isEmpty() || blocks.last().paragraphIndex != paragraphIndex))
+                                with(density) { CodeCardVerticalInset.roundToPx() } else 0
                             var gap = if (blocks.isEmpty()) 0 else with(density) { CodeShapeLineGap.roundToPx() }
-                            val remainder = line.text.substring(consumed)
+                            val remainder = if (line.text.isEmpty()) " " else line.text.substring(consumed)
                             val isSubheading = kind == ParagraphKind.SUBHEADING
                             val paragraphHeadingStart = source.indexOfFirst { !it.isWhitespace() }.coerceAtLeast(0)
                             val visualPrefix = if (
@@ -381,7 +395,7 @@ internal fun paginateChapter(
                                 if (isSubheading) "## " else "# "
                             } else ""
                             val layout = measurer.measure(visualPrefix + remainder, codeStyle, constraints = lineConstraints)
-                            val room = limit - usedHeight - gap
+                            val room = limit - usedHeight - gap - cardPadding
                             if (consumed == 0 && layout.size.height + notePadding <= limit && layout.size.height + notePadding > room && (blocks.isNotEmpty() || showHeading)) {
                                 nextPage(paragraphIndex, line.originalStart)
                                 continue
@@ -394,14 +408,14 @@ internal fun paginateChapter(
                                 continue
                             }
                             val shownLines = if (linesFit == 0) 1 else linesFit
-                            val splitAt = if (shownLines >= layout.lineCount) remainder.length
+                            val splitAt = if (line.text.isEmpty()) 0 else if (shownLines >= layout.lineCount) remainder.length
                             else (layout.getLineEnd(shownLines - 1, visibleEnd = false) - visualPrefix.length)
                                 .coerceIn(1, remainder.length)
                             if (blocks.isEmpty()) gap = 0
                             val absoluteStart = line.originalStart + consumed
                             val absoluteEnd = absoluteStart + splitAt
                             blocks += ReaderBlock(
-                                text = remainder.substring(0, splitAt),
+                                text = if (line.text.isEmpty()) " " else remainder.substring(0, splitAt),
                                 paragraphIndex = paragraphIndex,
                                 startOffset = absoluteStart,
                                 paragraphStart = absoluteStart == 0,
@@ -410,13 +424,13 @@ internal fun paginateChapter(
                                 gapPx = gap,
                                 style = style,
                                 codeIndent = line.indentLevel,
-                                codeLineNumber = if (typography.codeLineNumbers && consumed == 0) codeLineNumber else null,
+                                codeLineNumber = if (typography.codeFormat && typography.codeLineNumbers && consumed == 0) codeLineNumber else null,
                                 codeTokens = line.tokens.filter { it.start < absoluteEnd && it.end > absoluteStart },
                                 codeHeading = visualPrefix.trimEnd().ifEmpty { null },
                             )
-                            usedHeight += gap + layout.getLineBottom(shownLines - 1).toInt() + notePadding
+                            usedHeight += gap + layout.getLineBottom(shownLines - 1).toInt() + notePadding + cardPadding
                             pageCharacters += splitAt
-                            consumed += splitAt
+                            consumed = if (line.text.isEmpty()) 1 else consumed + splitAt
                             if (consumed < line.text.length) nextPage(paragraphIndex, line.originalStart + consumed)
                         }
                     }

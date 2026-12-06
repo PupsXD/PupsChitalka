@@ -215,8 +215,9 @@ private inline fun toChapter(chapter: PdfChapter, picture: (Int, PdfRect) -> Par
                 paragraphs += ""
                 continue
             }
+            PdfItemKind.CODE -> ParagraphKind.CODE
         }
-        val text = normalizeText(item.text)
+        val text = if (kind == ParagraphKind.CODE) item.text.replace("\r\n", "\n").replace('\r', '\n') else normalizeText(item.text)
         if (text.isEmpty()) continue
         if (kind != null) styles[paragraphs.size] = ParagraphStyle(kind)
         paragraphs += text

@@ -19,8 +19,8 @@ internal fun readTextBook(file: File, fallbackTitle: String, format: String): Bo
         val article = document.selectFirst("article") ?: document.selectFirst("main") ?: document.body()
         val content = article.clone()
         content.select("script, style, nav, aside, header, footer, form, iframe, .ad, .ads, .advertisement, .comments, #comments").remove()
-        val paragraphs = htmlParagraphs(content)
-        if (paragraphs.isEmpty()) throw IOException("В HTML нет текста для чтения")
+        val blocks = htmlBlocks(content)
+        if (blocks.isEmpty()) throw IOException("В HTML нет текста для чтения")
         val title = document.selectFirst("h1")?.text()?.let(::normalizeText)
             ?.takeIf(String::isNotBlank)
             ?: document.title().let(::normalizeText).ifBlank { fallbackTitle }
@@ -29,7 +29,7 @@ internal fun readTextBook(file: File, fallbackTitle: String, format: String): Bo
         val warnings = if (content.select("img, svg").isNotEmpty()) {
             listOf("Изображения HTML не отображаются в текстовой читалке")
         } else emptyList()
-        return Book(title = title, author = author, format = format, chapters = chaptersFromParagraphs(title, paragraphs), warnings = warnings)
+        return Book(title = title, author = author, format = format, chapters = chaptersFromBlocks(title, blocks), warnings = warnings)
     }
 
     val (text, guessedEncoding) = decodeText(file.readBytes())

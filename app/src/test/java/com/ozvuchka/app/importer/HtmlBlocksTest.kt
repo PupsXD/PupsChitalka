@@ -6,8 +6,44 @@ import com.ozvuchka.app.data.ParagraphStyle
 import org.jsoup.Jsoup
 import org.junit.Assert.assertEquals
 import org.junit.Test
+import java.io.File
 
 class HtmlBlocksTest {
+    @Test
+    fun htmlBookImportKeepsCodeStyleAndLayout() {
+        val file = File.createTempFile("html-code-", ".html")
+        try {
+            file.writeText("<html><body><p>Before code.</p><pre>  val x = 1<br><br>  return x</pre><p>After code.</p></body></html>")
+            val book = readTextBook(file, "Fallback", "HTML")
+            val chapter = book.chapters.single()
+            assertEquals(listOf("Before code.", "  val x = 1\n\n  return x", "After code."), chapter.paragraphs)
+            assertEquals(ParagraphStyle(ParagraphKind.CODE), chapter.styles[1])
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun codeBlocksKeepIndentBlankLinesAndNestedHighlightMarkup() {
+        val body = Jsoup.parse("""
+            <pre><code>  val answer = 42<br><br>    println(answer)</code></pre>
+            <div class="sourceCode"><p>if ok {<span class="kw"> return</span> true
+            }</p></div>
+            <code>standalone()</code>
+            <p>Use <code>inline_value</code> safely.</p>
+        """).body()
+        assertEquals(
+            listOf(
+                "  val answer = 42\n\n    println(answer)" to ParagraphStyle(ParagraphKind.CODE),
+                "if ok { return true\n            }" to ParagraphStyle(ParagraphKind.CODE),
+                "standalone()" to ParagraphStyle(ParagraphKind.CODE),
+                "Use inline_value safely." to null,
+            ),
+            htmlBlocks(body),
+        )
+        assertEquals("  first  item\n\n second", normalizeCodeText("\r\n  first\titem\r\n\r\n second\r"))
+    }
+
     @Test
     fun headingsPicturesCaptionsAndTablesKeepTheirLook() {
         val body = Jsoup.parse(

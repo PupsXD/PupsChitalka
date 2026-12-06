@@ -115,6 +115,7 @@ object BookExporter {
                 ParagraphKind.SUBHEADING -> append("<h3>${xml(paragraph)}</h3>")
                 ParagraphKind.NOTE -> append("<blockquote class=\"note\"><p>${xml(paragraph)}</p></blockquote>")
                 ParagraphKind.CAPTION -> append("<p class=\"caption\">${xml(paragraph)}</p>")
+                ParagraphKind.CODE -> append("<pre><code>${xml(paragraph)}</code></pre>")
                 ParagraphKind.IMAGE -> style.image?.let(pictureHref)?.let { href ->
                     append("<div class=\"figure\"><img src=\"$href\" alt=\"\"/></div>")
                 }
@@ -169,6 +170,7 @@ object BookExporter {
                             paragraph.split('\t').forEach { append("<$cell>${xml(it)}</$cell>") }
                             append("</tr>")
                         }
+                        ParagraphKind.CODE -> append("<cite class=\"code\"><p>${xml(paragraph)}</p></cite>")
                         null -> append("<p>${xml(paragraph)}</p>")
                     }
                 }

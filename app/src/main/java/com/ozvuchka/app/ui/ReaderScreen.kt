@@ -8,6 +8,9 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.awaitVerticalTouchSlopOrCancellation
@@ -43,6 +46,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -109,6 +113,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
@@ -140,6 +145,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.flow.Flow
 import java.util.Locale
@@ -337,7 +343,11 @@ fun ReaderScreen(
     val layoutDirection = LocalLayoutDirection.current
     val haptics = LocalHapticFeedback.current
     val safeInsets = WindowInsets.systemBarsIgnoringVisibility.union(WindowInsets.displayCutout).asPaddingValues()
-    val margin = state.typography.margin.horizontalDp.dp
+    val margin = (if (state.typography.codeFormat) when (state.typography.margin) {
+        ReaderMargin.NARROW -> 4
+        ReaderMargin.NORMAL -> 8
+        ReaderMargin.WIDE -> 14
+    } else state.typography.margin.horizontalDp).dp
     val footerHeight = 22.dp
 
     // Brightness follows a swipe up or down the left third of the page; below the screen's minimum a
@@ -388,6 +398,7 @@ fun ReaderScreen(
                 colors = colors,
                 safeInsets = safeInsets,
                 margin = margin,
+                chromeVisible = chromeVisible,
                 searchMark = searchMark,
                 pageTurns = pageTurns,
                 onToggleChrome = { chromeVisible = !chromeVisible },
@@ -419,7 +430,7 @@ fun ReaderScreen(
             val heightPx = with(density) {
                 constraints.maxHeight - safeInsets.calculateTopPadding().roundToPx() -
                     safeInsets.calculateBottomPadding().roundToPx() - PageVerticalPadding.roundToPx() * 2 -
-                    (if (state.typography.codeFormat) CodeShapeChromeInset.roundToPx() else 0) - footerHeight.roundToPx()
+                    (if (state.typography.codeFormat && chromeVisible) CodeShapeChromeInset.roundToPx() else 0) - footerHeight.roundToPx()
             }
             fun layout(view: ChapterView, maxPages: Int = Int.MAX_VALUE): List<ReaderPage> =
                 layouts.pages(view, state.typography, widthPx, heightPx, maxPages) {
@@ -570,7 +581,7 @@ fun ReaderScreen(
                                 .padding(
                                     start = margin,
                                     end = margin,
-                                    top = PageVerticalPadding + if (state.typography.codeFormat) CodeShapeChromeInset else 0.dp,
+                                    top = PageVerticalPadding + if (state.typography.codeFormat && chromeVisible) CodeShapeChromeInset else 0.dp,
                                     bottom = PageVerticalPadding,
                                 ),
                         ) {
@@ -714,7 +725,7 @@ fun ReaderScreen(
                             .padding(
                                 start = margin,
                                 end = margin,
-                                top = PageVerticalPadding + if (state.typography.codeFormat) CodeShapeChromeInset else 0.dp,
+                                top = PageVerticalPadding + if (state.typography.codeFormat && chromeVisible) CodeShapeChromeInset else 0.dp,
                                 bottom = PageVerticalPadding,
                             ),
                     ) {
@@ -1007,19 +1018,42 @@ private fun PageContent(
             if (page.hasHeading) {
                 ChapterHeading(view.title, colors, view.label, state.typography, highlighted = live && state.narration.paragraphIndex == -1, codeLineCount = codeGutterWidth, theme = state.theme)
             }
-            page.blocks.forEachIndexed { blockIndex, block ->
+            var blockIndex = 0
+            while (blockIndex < page.blocks.size) {
+                val block = page.blocks[blockIndex]
+                val groupedCode = block.codeIndent != null && isCodeBlock(block, view)
+                var groupEnd = blockIndex
+                if (groupedCode) while (groupEnd + 1 < page.blocks.size &&
+                    page.blocks[groupEnd + 1].paragraphIndex == block.paragraphIndex &&
+                    page.blocks[groupEnd + 1].codeIndent != null
+                ) groupEnd++
                 if (block.gapPx > 0) Spacer(Modifier.height(with(density) { block.gapPx.toDp() }))
-                PageBlock(
-                    block = block,
-                    view = view,
-                    state = state,
-                    colors = colors,
-                    codeGutterWidth = codeGutterWidth,
-                    live = live,
-                    searchMark = searchMark,
-                    onPicture = onPicture,
-                    onLayout = { coordinates, layout -> onLayout(blockIndex, coordinates, layout) },
-                )
+                if (groupedCode) {
+                    Column(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(colors.surface)
+                            .border(1.dp, colors.line, RoundedCornerShape(8.dp)).padding(horizontal = 8.dp, vertical = 6.dp),
+                    ) {
+                        for (index in blockIndex..groupEnd) {
+                            val line = page.blocks[index]
+                            if (index > blockIndex && line.gapPx > 0) Spacer(Modifier.height(with(density) { line.gapPx.toDp() }))
+                            PageBlock(
+                                block = line, view = view, state = state, colors = colors,
+                                codeGutterWidth = codeGutterWidth, live = live, searchMark = searchMark,
+                                onPicture = onPicture, insideCodeCard = true,
+                                onLayout = { coordinates, layout -> onLayout(index, coordinates, layout) },
+                            )
+                        }
+                    }
+                } else {
+                    val contentBlockIndex = blockIndex
+                    PageBlock(
+                        block = block, view = view, state = state, colors = colors,
+                        codeGutterWidth = codeGutterWidth, live = live, searchMark = searchMark,
+                        onPicture = onPicture,
+                        onLayout = { coordinates, layout -> onLayout(contentBlockIndex, coordinates, layout) },
+                    )
+                }
+                blockIndex = groupEnd + 1
             }
             if (view.paragraphs.isEmpty()) {
                 Text("В этой главе пока нет доступного текста.", color = colors.muted)
@@ -1102,20 +1136,21 @@ private fun CodeShapeRow(
     content: @Composable (Modifier) -> Unit,
 ) {
     Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), verticalAlignment = Alignment.Top) {
-        if (typography.codeLineNumbers) Text(
+        if (typography.codeFormat && typography.codeLineNumbers) Text(
             lineNumber?.toString()?.padStart(lastLineNumber.coerceAtLeast(1).toString().length)
                 ?: " ".repeat(lastLineNumber.coerceAtLeast(1).toString().length),
             color = colors.muted.copy(alpha = 0.85f),
             fontFamily = FontFamily.Monospace,
-            fontSize = (typography.fontSizeSp * 0.72f).sp,
-            modifier = Modifier.width(codeLineGutterDp(typography, lastLineNumber).dp),
+            fontSize = (typography.fontSizeSp * 0.62f).sp,
+            textAlign = TextAlign.End,
+            modifier = Modifier.width(codeLineGutterDp(typography, lastLineNumber).dp).padding(end = 6.dp),
         )
         Box(
-            Modifier.width((indentLevel * 14).dp)
+            Modifier.width((indentLevel * 10).dp)
                 .fillMaxHeight()
                 .drawWithContent {
                     repeat(indentLevel) { level ->
-                        val x = level * 14.dp.toPx() + 3.dp.toPx()
+                        val x = level * 10.dp.toPx() + 3.dp.toPx()
                         drawLine(colors.line.copy(alpha = 0.7f), Offset(x, 0f), Offset(x, size.height), 1.dp.toPx())
                     }
                     drawContent()
@@ -1135,6 +1170,7 @@ private fun PageBlock(
     live: Boolean,
     searchMark: ReaderJump?,
     onPicture: (ParagraphStyle) -> Unit,
+    insideCodeCard: Boolean = false,
     onLayout: (LayoutCoordinates?, TextLayoutResult?) -> Unit,
 ) {
     val kind = block.style?.kind
@@ -1212,9 +1248,37 @@ private fun PageBlock(
             Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(colors.accent.copy(alpha = 0.055f)).border(1.dp, colors.line, RoundedCornerShape(10.dp))) {
                 codeContent(Modifier.padding(start = ReaderInsets.noteStart, end = ReaderInsets.noteEnd, top = ReaderInsets.noteVertical, bottom = ReaderInsets.noteVertical))
             }
+        } else if (insideCodeCard) {
+            codeContent(Modifier.fillMaxWidth())
+        } else if (isCodeBlock(block, view)) {
+            Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(colors.surface)
+                .border(1.dp, colors.line, RoundedCornerShape(8.dp))) {
+                codeContent(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp))
+            }
         } else codeContent(Modifier.fillMaxWidth())
     } else {
         text(Modifier.fillMaxWidth())
+    }
+}
+
+private fun isCodeBlock(block: ReaderBlock, view: ChapterView): Boolean =
+    block.style?.kind == ParagraphKind.CODE ||
+        (block.paragraphIndex in view.paragraphs.indices && CodeShapeFormatter.isLikelyCodeBlock(view.paragraphs[block.paragraphIndex]))
+
+private fun codeCardRowModifier(colors: ReadingColors, first: Boolean, last: Boolean): Modifier {
+    val shape = RoundedCornerShape(
+        topStart = if (first) 8.dp else 0.dp,
+        topEnd = if (first) 8.dp else 0.dp,
+        bottomStart = if (last) 8.dp else 0.dp,
+        bottomEnd = if (last) 8.dp else 0.dp,
+    )
+    return Modifier.clip(shape).drawBehind {
+        drawRect(colors.surface)
+        val stroke = 1.dp.toPx()
+        drawLine(colors.line, Offset(stroke / 2, 0f), Offset(stroke / 2, size.height), stroke)
+        drawLine(colors.line, Offset(size.width - stroke / 2, 0f), Offset(size.width - stroke / 2, size.height), stroke)
+        if (first) drawLine(colors.line, Offset(0f, stroke / 2), Offset(size.width, stroke / 2), stroke)
+        if (last) drawLine(colors.line, Offset(0f, size.height - stroke / 2), Offset(size.width, size.height - stroke / 2), stroke)
     }
 }
 
@@ -1283,14 +1347,18 @@ private fun PagePicture(
     val name = style.image ?: return
     val context = LocalContext.current
     val density = LocalDensity.current
-    val picture by produceState<ImageBitmap?>(null, bookId, name, block.widthPx) {
-        value = withContext(Dispatchers.IO) {
-            runCatching { BookImages.load(context, bookId, name, block.widthPx)?.asImageBitmap() }.getOrNull()
+    BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        val renderWidth = if (block.widthPx > 0) with(density) { block.widthPx.toDp() } else maxWidth
+        val ratioHeight = if (style.width > 0 && style.height > 0) renderWidth * style.height / style.width else renderWidth * 0.75f
+        val renderHeight = if (block.heightPx > 0) with(density) { block.heightPx.toDp() } else ratioHeight.coerceAtMost(420.dp)
+        val maxBitmapWidth = with(density) { renderWidth.roundToPx() }.coerceAtLeast(64)
+        val picture by produceState<ImageBitmap?>(null, bookId, name, maxBitmapWidth) {
+            value = withContext(Dispatchers.IO) {
+                runCatching { BookImages.load(context, bookId, name, maxBitmapWidth)?.asImageBitmap() }.getOrNull()
+            }
         }
-    }
-    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
         Box(
-            Modifier.size(with(density) { block.widthPx.toDp() }, with(density) { block.heightPx.toDp() })
+            Modifier.size(renderWidth, renderHeight)
                 .clip(RoundedCornerShape(4.dp))
                 .background(if (picture == null) colors.line else Color.White)
                 .onGloballyPositioned { onLayout(it, null) },
@@ -1327,6 +1395,7 @@ private fun TableRow(block: ReaderBlock, view: ChapterView, state: ReaderUiState
     Row(
         Modifier.fillMaxWidth()
             .height(with(density) { block.heightPx.toDp() })
+            .then(if (block.oversized) Modifier.verticalScroll(rememberScrollState()) else Modifier)
             .background(
                 when {
                     spoken -> colors.highlight
@@ -2213,6 +2282,7 @@ private fun ReaderScrollView(
     colors: ReadingColors,
     safeInsets: PaddingValues,
     margin: androidx.compose.ui.unit.Dp,
+    chromeVisible: Boolean,
     searchMark: ReaderJump?,
     pageTurns: Flow<Int>,
     onToggleChrome: () -> Unit,
@@ -2224,13 +2294,17 @@ private fun ReaderScrollView(
 ) {
     key(state.bookId, state.chapterIndex) {
     val shapedLines = remember(state.paragraphs, state.styles, state.typography.codeFormat) {
-        if (!state.typography.codeFormat) emptyList()
-        else state.paragraphs.mapIndexed { i, p ->
-            if (state.styles[i]?.kind in setOf(ParagraphKind.IMAGE, ParagraphKind.TABLE_ROW, ParagraphKind.TABLE_HEADER)) emptyList()
-            else CodeShapeFormatter.format(p, heading = state.styles[i]?.kind in setOf(ParagraphKind.HEADING, ParagraphKind.SUBHEADING))
+        state.paragraphs.mapIndexed { i, p ->
+            val kind = state.styles[i]?.kind
+            when {
+                kind in setOf(ParagraphKind.IMAGE, ParagraphKind.TABLE_ROW, ParagraphKind.TABLE_HEADER, ParagraphKind.CAPTION) -> emptyList()
+                kind == ParagraphKind.CODE || CodeShapeFormatter.isLikelyCodeBlock(p) -> CodeShapeFormatter.formatCodeBlock(p)
+                state.typography.codeFormat -> CodeShapeFormatter.format(p, heading = kind in setOf(ParagraphKind.HEADING, ParagraphKind.SUBHEADING))
+                else -> emptyList()
+            }
         }
     }
-    val codeLines = if (state.typography.codeFormat) shapedLines else emptyList()
+    val codeLines = shapedLines
     val codeLineNumberStarts = remember(codeLines) {
         codeLines.runningFold(3) { nextNumber, lines -> nextNumber + lines.size }.dropLast(1)
     }
@@ -2253,6 +2327,19 @@ private fun ReaderScrollView(
     }
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = initialItem)
     val density = LocalDensity.current
+    val textMeasurer = rememberTextMeasurer()
+    val codeScrollWidths = remember(codeLines, state.typography, density) {
+        codeLines.map { lines ->
+            lines.maxOfOrNull { line ->
+                textMeasurer.measure(
+                    text = line.text,
+                    style = codeShapeTextStyle(state.typography),
+                    constraints = Constraints(maxWidth = Constraints.Infinity, maxHeight = Constraints.Infinity),
+                ).size.width
+            } ?: 0
+        }
+    }
+    val scrollTopInset = if (state.typography.codeFormat) 20.dp else 28.dp
     val scrollTextGeometry = remember { mutableMapOf<Pair<Int, Int>, ScrollTextGeometry>() }
     var listCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
     var sourceReadingAnchor by remember { mutableStateOf<Pair<Int, Int>?>(null) }
@@ -2266,8 +2353,8 @@ private fun ReaderScrollView(
         }
         val listTop = listCoordinates?.takeIf { it.isAttached }?.positionInRoot()?.y ?: return
         val viewportTop = listTop + with(density) {
-            safeInsets.calculateTopPadding().toPx() + 28.dp.toPx() +
-                if (state.typography.codeFormat) CodeShapeChromeInset.toPx() else 0f
+            safeInsets.calculateTopPadding().toPx() + scrollTopInset.toPx() +
+                if (state.typography.codeFormat && chromeVisible) CodeShapeChromeInset.toPx() else 0f
         }
         val viewportBottom = listTop + (listCoordinates?.size?.height ?: 0) - with(density) {
             safeInsets.calculateBottomPadding().toPx() + 96.dp.toPx()
@@ -2301,8 +2388,8 @@ private fun ReaderScrollView(
         val restoring = state.typography != previousScrollTypography
         val listTop = listCoordinates?.takeIf { it.isAttached }?.positionInRoot()?.y
         val viewportTop = listTop?.plus(with(density) {
-            safeInsets.calculateTopPadding().toPx() + 28.dp.toPx() +
-                if (state.typography.codeFormat) CodeShapeChromeInset.toPx() else 0f
+            safeInsets.calculateTopPadding().toPx() + scrollTopInset.toPx() +
+                if (state.typography.codeFormat && chromeVisible) CodeShapeChromeInset.toPx() else 0f
         })
         val viewportBottom = listTop?.plus(listCoordinates?.size?.height?.toFloat() ?: 0f)?.minus(with(density) {
             safeInsets.calculateBottomPadding().toPx() + 96.dp.toPx()
@@ -2327,6 +2414,7 @@ private fun ReaderScrollView(
         )
     }
     val codeGutter = codeLines.sumOf { it.size }.coerceAtLeast(1)
+    val codeScrollStates = remember { mutableMapOf<Int, ScrollState>() }
     val remainingByParagraph = remember(state.paragraphs) { remainingCharacterSuffixes(state.paragraphs) }
 
     fun listItemForSource(paragraphIndex: Int, sourceOffset: Int = 0): Int {
@@ -2334,7 +2422,9 @@ private fun ReaderScrollView(
         if (state.paragraphs.isEmpty()) return 0
         val paragraph = paragraphIndex.coerceIn(0, (state.paragraphs.size - 1).coerceAtLeast(0))
         val lines = shapedLines.getOrNull(paragraph).orEmpty()
-        val targetLine = if (state.typography.codeFormat && lines.isNotEmpty()) {
+        val paragraphIsCode = state.styles[paragraph]?.kind == ParagraphKind.CODE ||
+            CodeShapeFormatter.isLikelyCodeBlock(state.paragraphs[paragraph])
+        val targetLine = if ((state.typography.codeFormat || paragraphIsCode) && lines.isNotEmpty()) {
             lines.indexOfFirst { sourceOffset == it.originalStart }.takeIf { it >= 0 } ?: lines.indices.minBy { lineIndex ->
                 val line = lines[lineIndex]
                 when {
@@ -2375,7 +2465,9 @@ private fun ReaderScrollView(
             val textGeometry = scrollTextGeometry.values.asSequence()
                 .filter { geometry ->
                     geometry.coordinates.isAttached && geometry.block.paragraphIndex == anchor.first &&
-                        (geometry.block.codeIndent != null) == state.typography.codeFormat
+                        (geometry.block.codeIndent != null) == (state.typography.codeFormat ||
+                            state.styles[anchor.first]?.kind == ParagraphKind.CODE ||
+                            CodeShapeFormatter.isLikelyCodeBlock(state.paragraphs.getOrElse(anchor.first) { "" }))
                 }
                 .minByOrNull { geometry ->
                     val start = geometry.block.startOffset
@@ -2395,8 +2487,8 @@ private fun ReaderScrollView(
                 val line = textGeometry.layout.getLineForOffset(localOffset)
                 val targetY = textGeometry.coordinates.positionInRoot().y + textGeometry.layout.getLineTop(line)
                 val viewportTop = listTop + with(density) {
-                    safeInsets.calculateTopPadding().toPx() + 28.dp.toPx() +
-                        if (state.typography.codeFormat) CodeShapeChromeInset.toPx() else 0f
+                    safeInsets.calculateTopPadding().toPx() + scrollTopInset.toPx() +
+                        if (state.typography.codeFormat && chromeVisible) CodeShapeChromeInset.toPx() else 0f
                 }
                 listState.scrollBy(targetY - viewportTop)
             }
@@ -2444,7 +2536,7 @@ private fun ReaderScrollView(
     }
 
     // Follow active narration automatically when not dragging.
-    LaunchedEffect(state.narration.paragraphIndex, state.narration.textOffset.takeIf { state.typography.codeFormat }, state.typography.codeFormat) {
+    LaunchedEffect(state.narration.paragraphIndex, state.narration.textOffset, state.typography.codeFormat) {
         val paragraph = state.narration.paragraphIndex ?: return@LaunchedEffect
         if (listState.isScrollInProgress) return@LaunchedEffect
         val targetItem = listItemForSource(paragraph, state.narration.textOffset.coerceAtLeast(0))
@@ -2463,7 +2555,7 @@ private fun ReaderScrollView(
         contentPadding = PaddingValues(
             start = margin + safeInsets.calculateLeftPadding(LocalLayoutDirection.current),
             end = margin + safeInsets.calculateRightPadding(LocalLayoutDirection.current),
-            top = safeInsets.calculateTopPadding() + 28.dp + if (state.typography.codeFormat) CodeShapeChromeInset else 0.dp,
+            top = safeInsets.calculateTopPadding() + scrollTopInset + if (state.typography.codeFormat && chromeVisible) CodeShapeChromeInset else 0.dp,
             bottom = safeInsets.calculateBottomPadding() + 96.dp,
         ),
         verticalArrangement = Arrangement.Top,
@@ -2505,15 +2597,15 @@ private fun ReaderScrollView(
                     maxLines = Int.MAX_VALUE,
                     gapPx = 0,
                     style = style,
-                    widthPx = with(density) { 320.dp.roundToPx() },
-                    heightPx = if (style?.kind == ParagraphKind.IMAGE && style.width > 0 && style.height > 0) {
-                        with(density) { (320.dp * style.height / style.width).coerceAtMost(420.dp).roundToPx() }
-                    } else {
+                    widthPx = if (style?.kind == ParagraphKind.IMAGE) 0 else with(density) { 320.dp.roundToPx() },
+                    heightPx = if (style?.kind == ParagraphKind.IMAGE) 0 else {
                         with(density) { 220.dp.roundToPx() }
                     },
                 )
                 if (line != null) {
                     val lineIndex = requireNotNull(entry.codeLineIndex)
+                    val codeBlock = isCodeBlock(block, currentView)
+                    val sharedScroll = if (codeBlock) remember(index) { codeScrollStates.getOrPut(index) { ScrollState(0) } } else null
                     ScrollParagraphBlock(
                         block = block.copy(
                             text = line.text,
@@ -2521,7 +2613,7 @@ private fun ReaderScrollView(
                             visibleLength = line.text.length,
                             paragraphStart = lineIndex == 0,
                             codeIndent = line.indentLevel,
-                            codeLineNumber = if (state.typography.codeLineNumbers) codeLineNumberStarts[index] + lineIndex else null,
+                            codeLineNumber = if (state.typography.codeFormat && state.typography.codeLineNumbers) codeLineNumberStarts[index] + lineIndex else null,
                             codeTokens = line.tokens,
                             codeHeading = if (lineIndex == 0 && line.headingPrefix != null && !line.text.trimStart().startsWith("#")) {
                                 if (style?.kind == ParagraphKind.SUBHEADING) "##" else "#"
@@ -2531,6 +2623,10 @@ private fun ReaderScrollView(
                         state = state,
                         colors = colors,
                         codeGutterWidth = codeGutter,
+                        codeScrollState = sharedScroll,
+                        codeScrollContentWidth = if (codeBlock) with(density) { codeScrollWidths[index].toDp() } else 0.dp,
+                        codeCardStart = codeBlock && lineIndex == 0,
+                        codeCardEnd = codeBlock && lineIndex == codeLines[index].lastIndex,
                         searchMark = searchMark,
                         onToggleChrome = onToggleChrome,
                         onTextGeometry = onScrollTextGeometry,
@@ -2545,7 +2641,7 @@ private fun ReaderScrollView(
                     )
                     val nextEntry = scrollEntries.getOrNull(entryIndex + 1)
                     val nextSameParagraph = nextEntry?.paragraphIndex == index && nextEntry.codeLineIndex != null
-                    Spacer(Modifier.height(if (nextSameParagraph) 3.dp else paragraphGap))
+                    if (!(codeBlock && nextSameParagraph)) Spacer(Modifier.height(if (nextSameParagraph) 3.dp else paragraphGap))
                 } else {
                     ScrollParagraphBlock(
                         block = block,
@@ -2558,7 +2654,12 @@ private fun ReaderScrollView(
                         onWordLongPress = { offset -> wordTargetAt(state.paragraphs, index, offset, state.language)?.let(onWordLongPress) },
                         onPicture = onPicture,
                     )
-                    Spacer(Modifier.height(paragraphGap))
+                    val nextTableKind = scrollEntries.getOrNull(entryIndex + 1)?.let { next ->
+                        state.styles[next.paragraphIndex]?.kind
+                    }
+                    val currentIsTable = style?.kind in setOf(ParagraphKind.TABLE_HEADER, ParagraphKind.TABLE_ROW)
+                    val nextIsTable = nextTableKind in setOf(ParagraphKind.TABLE_HEADER, ParagraphKind.TABLE_ROW)
+                    if (!(currentIsTable && nextIsTable)) Spacer(Modifier.height(paragraphGap))
                 }
             }
         }
@@ -2639,6 +2740,10 @@ private fun ScrollParagraphBlock(
     state: ReaderUiState,
     colors: ReadingColors,
     codeGutterWidth: Int = 0,
+    codeScrollState: ScrollState? = null,
+    codeScrollContentWidth: androidx.compose.ui.unit.Dp = 0.dp,
+    codeCardStart: Boolean = true,
+    codeCardEnd: Boolean = true,
     searchMark: ReaderJump?,
     onToggleChrome: () -> Unit,
     onTextGeometry: (ReaderBlock, LayoutCoordinates, TextLayoutResult) -> Unit = { _, _, _ -> },
@@ -2655,7 +2760,7 @@ private fun ScrollParagraphBlock(
         val spoken = state.narration.paragraphIndex == block.paragraphIndex
         val cellStyle = readerStyleFor(kind, state.typography, view.language)
         Row(
-            Modifier.fillMaxWidth()
+            Modifier.fillMaxWidth().height(IntrinsicSize.Min)
                 .background(
                     when {
                         spoken -> colors.highlight
@@ -2665,7 +2770,8 @@ private fun ScrollParagraphBlock(
                 )
                 .border(0.5.dp, colors.line),
         ) {
-            cells.forEach { cell ->
+            cells.forEachIndexed { index, cell ->
+                if (index > 0) Box(Modifier.width(0.5.dp).fillMaxHeight().background(colors.line))
                 Text(
                     cell,
                     modifier = Modifier.weight(1f).padding(horizontal = ReaderInsets.cellHorizontal, vertical = ReaderInsets.cellVertical),
@@ -2722,7 +2828,10 @@ private fun ScrollParagraphBlock(
                 val activeModifier = if (isNarrationCodeLine(block, state)) Modifier.semantics { stateDescription = "Читается" } else Modifier
                 Text(
                     displayed,
-                    modifier = inner.then(outer).then(gestureModifier).then(activeModifier)
+                    modifier = inner.then(outer)
+                        .then(if (isCodeBlock(block, view)) Modifier.horizontalScroll(codeScrollState ?: rememberScrollState()) else Modifier)
+                        .then(if (codeScrollContentWidth > 0.dp) Modifier.width(codeScrollContentWidth) else Modifier)
+                        .then(gestureModifier).then(activeModifier)
                         .onGloballyPositioned { textCoordinates = it; notifyScrollTextGeometry() },
                     color = color,
                     style = textStyle,
@@ -2736,6 +2845,15 @@ private fun ScrollParagraphBlock(
         if (kind == ParagraphKind.NOTE) {
             Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(colors.accent.copy(alpha = 0.055f)).border(1.dp, colors.line, RoundedCornerShape(10.dp))) {
                 codeContent(Modifier.padding(start = ReaderInsets.noteStart, end = ReaderInsets.noteEnd, top = ReaderInsets.noteVertical, bottom = ReaderInsets.noteVertical))
+            }
+        } else if (isCodeBlock(block, view)) {
+            Box(Modifier.fillMaxWidth().then(codeCardRowModifier(colors, codeCardStart, codeCardEnd))) {
+                codeContent(Modifier.fillMaxWidth().padding(
+                    start = 8.dp,
+                    end = 8.dp,
+                    top = if (codeCardStart) 6.dp else 0.dp,
+                    bottom = if (codeCardEnd) 6.dp else 0.dp,
+                ))
             }
         } else {
             codeContent(Modifier.fillMaxWidth())

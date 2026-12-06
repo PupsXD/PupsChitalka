@@ -24,6 +24,14 @@ internal fun normalizeText(value: String): String = value
     .replace(whiteSpace, " ")
     .trim()
 
+/** Normalize transport-level line endings and tabs without folding source layout into prose. */
+internal fun normalizeCodeText(value: String): String {
+    val lines = value.replace("\r\n", "\n").replace('\r', '\n').replace("\t", "  ").split('\n').toMutableList()
+    while (lines.firstOrNull()?.isBlank() == true) lines.removeAt(0)
+    while (lines.lastOrNull()?.isBlank() == true) lines.removeAt(lines.lastIndex)
+    return lines.joinToString("\n")
+}
+
 internal fun htmlParagraphs(root: Element): List<String> = htmlBlocks(root).map { it.first }
 
 /**
@@ -46,6 +54,38 @@ internal fun htmlBlocks(root: Element, image: (Element) -> ParagraphStyle? = { n
             is Element -> {
                 val tag = node.normalName().substringAfterLast(':')
                 if (tag in ignoredTags || node.hasAttr("hidden") || node.attr("aria-hidden") == "true") return
+                val codeClasses = setOf("code", "codeblock", "highlight", "listing", "sourcecode")
+                val classes = node.classNames().map { it.lowercase() }.toSet()
+                val standaloneFb2Code = tag == "code" && node.parents().none {
+                    it.normalName().substringAfterLast(':') in setOf("p", "span", "a", "emphasis", "strong")
+                }
+                val isCode = tag == "pre" || standaloneFb2Code ||
+                    (tag in setOf("div", "p", "blockquote", "cite") && classes.any(codeClasses::contains))
+                if (isCode) {
+                    flush()
+                    val raw = StringBuilder()
+                    fun appendCode(child: Node) {
+                        when (child) {
+                            is TextNode -> raw.append(child.wholeText)
+                            is Element -> {
+                                val childTag = child.normalName().substringAfterLast(':')
+                                if (childTag in ignoredTags) return
+                                if (childTag == "br") raw.append('\n')
+                                else {
+                                    val blockChild = childTag in blockTags && childTag !in setOf("pre", "code")
+                                    if (blockChild && raw.isNotEmpty() && raw.last() != '\n') raw.append('\n')
+                                    child.childNodes().forEach(::appendCode)
+                                    if (blockChild && raw.isNotEmpty() && raw.last() != '\n') raw.append('\n')
+                                }
+                            }
+                            else -> child.childNodes().forEach(::appendCode)
+                        }
+                    }
+                    node.childNodes().forEach(::appendCode)
+                    val code = normalizeCodeText(raw.toString())
+                    if (code.isNotEmpty()) result += code to ParagraphStyle(ParagraphKind.CODE)
+                    return
+                }
                 if (tag == "br") {
                     flush()
                     return
@@ -73,7 +113,6 @@ internal fun htmlBlocks(root: Element, image: (Element) -> ParagraphStyle? = { n
                     node.select("img, image").forEach(::visit)
                     return
                 }
-                val classes = node.className().lowercase()
                 val kind = when {
                     tag == "h1" || tag == "h2" -> ParagraphKind.HEADING
                     tag in setOf("h3", "h4", "h5", "h6", "subtitle") -> ParagraphKind.SUBHEADING
@@ -197,6 +236,33 @@ internal fun chaptersFromParagraphs(
             }
             current += paragraph
             characterCount += paragraph.length
+        }
+    }
+    flush()
+    return chapters
+}
+
+/** Like [chaptersFromParagraphs], but keeps imported looks with their original paragraph indexes. */
+internal fun chaptersFromBlocks(
+    bookTitle: String,
+    blocks: List<Pair<String, ParagraphStyle?>>,
+    maxChapterChars: Int = 30_000,
+): List<Chapter> {
+    val chapters = mutableListOf<Chapter>()
+    var title = bookTitle
+    var content = mutableListOf<Pair<String, ParagraphStyle?>>()
+    fun flush() {
+        if (content.isEmpty()) return
+        val chapter = chapterOf(title, content)
+        chapters += splitLongChapter(chapter, maxChapterChars)
+        content = mutableListOf()
+    }
+    blocks.forEach { block ->
+        if (block.second?.kind != ParagraphKind.CODE && block.first.isNotBlank() && isChapterHeading(block.first)) {
+            flush()
+            title = block.first
+        } else if (block.first.isNotEmpty() || block.second != null) {
+            content += block
         }
     }
     flush()

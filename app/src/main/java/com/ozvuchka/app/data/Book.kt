@@ -22,6 +22,9 @@ enum class ParagraphKind {
 
     /** The heading row of a table. */
     TABLE_HEADER,
+
+    /** A preformatted source listing; line breaks and indentation are significant. */
+    CODE,
 }
 
 /**

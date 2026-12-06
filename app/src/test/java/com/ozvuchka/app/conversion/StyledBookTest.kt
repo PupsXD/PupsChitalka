@@ -35,6 +35,7 @@ class StyledBookTest {
                     "Настройка\tПобеды",
                     "Без настроек\t929",
                     "Текст дальше.",
+                    "  val answer = 42\n\n    println(answer)",
                 ),
                 styles = mapOf(
                     0 to ParagraphStyle(ParagraphKind.HEADING),
@@ -43,6 +44,7 @@ class StyledBookTest {
                     4 to ParagraphStyle(ParagraphKind.NOTE),
                     5 to ParagraphStyle(ParagraphKind.TABLE_HEADER),
                     6 to ParagraphStyle(ParagraphKind.TABLE_ROW),
+                    8 to ParagraphStyle(ParagraphKind.CODE),
                 ),
             ),
         ),

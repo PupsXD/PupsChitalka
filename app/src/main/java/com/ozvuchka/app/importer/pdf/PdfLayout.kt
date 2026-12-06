@@ -79,7 +79,7 @@ internal class PdfPageInput(
 /** A chapter start from the PDF's own table of contents (bookmarks). */
 internal class PdfOutlineEntry(val title: String, val level: Int, val page: Int, val top: Float = 0f)
 
-internal enum class PdfItemKind { BODY, HEADING, SUBHEADING, NOTE, CAPTION, FIGURE }
+internal enum class PdfItemKind { BODY, HEADING, SUBHEADING, NOTE, CAPTION, FIGURE, CODE }
 
 /** A paragraph, heading or picture of the book, where it starts in the PDF. */
 internal class PdfItem(
@@ -522,6 +522,28 @@ private class Block(val lines: MutableList<PdfLine>) {
         lines += line
         box = box.union(line.box)
     }
+}
+
+private val pdfCodeSignal = Regex("^\\s*(?:def\\s+\\w+\\s*\\(|class\\s+\\w+(?:\\s*[{(:]|\\s*$)|(?:fun|fn|func|val|var|const|let)\\s+\\w+\\s*[:=(]|return\\s+\\S|import\\s+[\\w.]+|SELECT\\s+.+\\s+FROM\\b|#include\\s+<)|(?:->|=>|::|(?<!:)//|;\\s*$|[{}])")
+
+/** Recover PDF listing line breaks and visual indentation before the prose joiner flattens lines. */
+private fun codeLines(block: Block): List<String>? {
+    val lines = block.lines
+    if (lines.size < 2) return null
+    val signals = lines.count { pdfCodeSignal.containsMatchIn(it.text) }
+    val indented = lines.count { it.box.left > block.box.left + it.size * 0.8f }
+    if (signals < 2 && !(signals >= 1 && lines.size >= 3 && indented >= 2)) return null
+    val baseLeft = lines.minOf { it.box.left }
+    return lines.map { line ->
+        val indent = ((line.box.left - baseLeft) / (line.size * 0.45f).coerceAtLeast(1f)).toInt().coerceIn(0, 24)
+        " ".repeat(indent) + line.text
+    }
+}
+
+private fun codeLines(text: String): List<String>? {
+    val lines = text.replace("\r\n", "\n").replace('\r', '\n').lines()
+    if (lines.count(String::isNotBlank) < 2 || lines.count { pdfCodeSignal.containsMatchIn(it) } < 2) return null
+    return lines
 }
 
 private enum class FloatKind { NOTE, CAPTION, FIGURE }
@@ -1115,7 +1137,11 @@ internal class PdfBookLayout(
             val recognized = page.ocrParagraphs
             if (recognized != null) {
                 flushWithFloats()
-                recognized.forEach { items += PdfItem(PdfItemKind.BODY, it, page.index, 0f) }
+                recognized.forEach { text ->
+                    val code = codeLines(text)
+                    items += PdfItem(if (code == null) PdfItemKind.BODY else PdfItemKind.CODE,
+                        code?.joinToString("\n") ?: text, page.index, 0f)
+                }
                 continue
             }
             val flow = pageFlow(page)
@@ -1123,7 +1149,11 @@ internal class PdfBookLayout(
             for ((blockIndex, block) in flow.main.withIndex()) {
                 crossBoundaries(block.box.top)
                 val heading = flow.headings[block]
-                if (heading != null) {
+                val code = if (heading == null) codeLines(block) else null
+                if (code != null) {
+                    flushWithFloats()
+                    items += PdfItem(PdfItemKind.CODE, code.joinToString("\n"), page.index, block.box.top)
+                } else if (heading != null) {
                     flushWithFloats()
                     items += PdfItem(heading, tidy(titleCase(block)), page.index, block.box.top)
                 } else {

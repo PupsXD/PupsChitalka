@@ -2,16 +2,20 @@ package com.ozvuchka.app.ui
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
 import android.view.View
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.platform.LocalView
+import androidx.test.core.app.ApplicationProvider
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasStateDescription
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
@@ -22,6 +26,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
+import androidx.compose.ui.test.swipeLeft
 import kotlinx.coroutines.flow.MutableSharedFlow
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -32,6 +37,9 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
+import com.ozvuchka.app.data.BookImages
+import com.ozvuchka.app.data.ParagraphKind
+import com.ozvuchka.app.data.ParagraphStyle
 
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -39,6 +47,115 @@ import java.io.File
 class CodeShapeUiTest {
     @get:Rule val compose = createComposeRule()
     private var hostView: View? = null
+
+    @Test fun longCodeRowsShareOneHorizontalRange() {
+        val source = "fun ready() {\n  val very_long_identifier = \"${"x".repeat(96)}TAIL_MARKER\"\n  println(very_long_identifier)\n}"
+        val holder = mutableStateOf(
+            ReaderUiState(
+                bookId = "codeshape-horizontal-scroll",
+                title = "Book",
+                chapterTitle = "Chapter",
+                chapterIndex = 0,
+                chapterCount = 1,
+                paragraphs = listOf(source),
+                styles = mapOf(0 to ParagraphStyle(ParagraphKind.CODE)),
+                readingMode = ReadingMode.SCROLL,
+                typography = ReaderTypography(codeFormat = true),
+            ),
+        )
+        compose.setContent { ReaderScreen(holder.value, IdleReaderActions, MutableSharedFlow(extraBufferCapacity = 1)) }
+        compose.waitForIdle()
+        compose.onNodeWithText("TAIL_MARKER", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("println", substring = true).performTouchInput { swipeLeft() }
+        compose.waitForIdle()
+        compose.onNodeWithText("TAIL_MARKER", substring = true).assertIsDisplayed()
+    }
+
+    @Test fun engineeringFixtureRendersInBothModesAndThemes() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val imageFile = requireNotNull(BookImages.file(context, "codeshape-engineering", "fixture.png"))
+        imageFile.parentFile?.mkdirs()
+        Bitmap.createBitmap(720, 230, Bitmap.Config.ARGB_8888).also { bitmap ->
+            Canvas(bitmap).apply {
+                drawColor(Color.rgb(18, 45, 58))
+                val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeWidth = 10f; style = Paint.Style.STROKE }
+                paint.color = Color.rgb(80, 190, 185)
+                drawRoundRect(26f, 24f, 694f, 206f, 24f, 24f, paint)
+                paint.style = Paint.Style.FILL
+                paint.color = Color.rgb(245, 180, 90)
+                drawCircle(160f, 115f, 26f, paint)
+                paint.color = Color.rgb(110, 180, 255)
+                drawRect(340f, 82f, 390f, 148f, paint)
+                paint.color = Color.rgb(160, 220, 150)
+                drawCircle(560f, 115f, 30f, paint)
+                paint.color = Color.WHITE
+                paint.strokeWidth = 7f
+                paint.style = Paint.Style.STROKE
+                drawLine(190f, 115f, 335f, 115f, paint)
+                drawLine(395f, 115f, 525f, 115f, paint)
+            }
+            imageFile.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        }
+        val paragraphs = listOf(
+            "Инженерный отчёт: система не теряет данные, потому что сохраняет исходные строки и 42 значения.",
+            "The reader keeps source offsets, and it does not split v0.3.1 or https://example.test/a.b. The `inline_code` and snake_case stay intact. The phrase \"quoted source\" remains prose.",
+            "  fun ready() {\n    val snake_case = 42\n\n    return snake_case\n  }",
+            "Параметр\tValue\tРезультат",
+            "Без потерь\t42\tУспех",
+            "",
+            "Рисунок: схема импорта",
+        )
+        val styles = mapOf(
+            2 to ParagraphStyle(ParagraphKind.CODE),
+            3 to ParagraphStyle(ParagraphKind.TABLE_HEADER),
+            4 to ParagraphStyle(ParagraphKind.TABLE_ROW),
+            5 to ParagraphStyle(ParagraphKind.IMAGE, "fixture.png", 720, 230),
+            6 to ParagraphStyle(ParagraphKind.CAPTION),
+        )
+        val holder = mutableStateOf(
+            ReaderUiState(
+                bookId = "codeshape-engineering", title = "Engineering", chapterTitle = "Engineering notes",
+                chapterIndex = 0, chapterCount = 1, paragraphs = paragraphs, styles = styles, language = "ru",
+                typography = ReaderTypography(fontSizeSp = 14f, lineSpacing = 1.15f, paragraphIndent = false,
+                    margin = ReaderMargin.NARROW, codeFormat = true, codeLineNumbers = true),
+                theme = ReaderTheme.DARK, readingMode = ReadingMode.SCROLL,
+            ),
+        )
+        val actions = object : ReaderActions by IdleReaderActions {
+            override fun typographyChanged(typography: ReaderTypography) { holder.value = holder.value.copy(typography = typography) }
+        }
+        compose.setContent {
+            val view = LocalView.current
+            SideEffect { hostView = view }
+            ReaderScreen(holder.value, actions, MutableSharedFlow(extraBufferCapacity = 1))
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("Инженерный отчёт:", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("The reader keeps", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("return snake_case", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Результат", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Успех", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Рисунок: схема импорта", substring = true).assertIsDisplayed()
+        compose.onNodeWithContentDescription("Иллюстрация").assertIsDisplayed()
+        compose.onNodeWithText("quoted source", substring = true).assertIsDisplayed()
+        compose.onRoot().performTouchInput { click(Offset(centerX, centerY)) }
+        compose.waitForIdle()
+        compose.onNodeWithText("\u0420\u0438\u0441\u0443\u043d\u043e\u043a: \u0441\u0445\u0435\u043c\u0430 \u0438\u043c\u043f\u043e\u0440\u0442\u0430", substring = true).assertIsDisplayed()
+        captureIfRequested("codeshape-eng-dark")
+
+        holder.value = holder.value.copy(theme = ReaderTheme.SEPIA, readingMode = ReadingMode.PAGINATED)
+        compose.waitForIdle()
+        compose.onNodeWithText("The reader keeps", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("return snake_case", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Результат", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Успех", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Рисунок: схема импорта", substring = true).assertIsDisplayed()
+        compose.onNodeWithContentDescription("Иллюстрация").assertIsDisplayed()
+        compose.onNodeWithText("quoted source", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("\u0420\u0438\u0441\u0443\u043d\u043e\u043a: \u0441\u0445\u0435\u043c\u0430 \u0438\u043c\u043f\u043e\u0440\u0442\u0430", substring = true).assertIsDisplayed()
+        captureIfRequested("codeshape-eng-sepia")
+        BookImages.delete(context, "codeshape-engineering")
+    }
 
     @Test fun topBarTogglesCodeFormatAndSettingsExposeLineNumbers() {
         val source = "\u041d\u0435 \u0442\u043e\u0440\u043e\u043f\u0438\u0441\u044c, \u043f\u043e\u0442\u043e\u043c\u0443 \u0447\u0442\u043e 42 \u0448\u0430\u0433\u0430 \u0432\u0430\u0436\u043d\u044b."
@@ -197,7 +314,12 @@ class CodeShapeUiTest {
     }
 
     private fun captureIfRequested(name: String) {
-        val directory = System.getenv("OZVUCHKA_SCREENSHOTS_DIR")?.takeIf(String::isNotBlank) ?: return
+        val enabled = System.getProperty("codeshape.capture").equals("true", ignoreCase = true) ||
+            System.getenv("OZVUCHKA_SCREENSHOTS_DIR")?.isNotBlank() == true
+        if (!enabled) return
+        val directory = System.getenv("OZVUCHKA_SCREENSHOTS_DIR")?.takeIf(String::isNotBlank)
+            ?: System.getProperty("codeshape.outputDir")
+            ?: File("build/codeshape-shots").absolutePath
         val file = File(directory, "$name.png")
         file.parentFile?.mkdirs()
         val view = requireNotNull(hostView) { "No rendered view available for $name" }.rootView

@@ -7,6 +7,43 @@ import org.junit.Test
 
 class CodeShapeFormatterTest {
     @Test
+    fun sourceBlockKeepsExactLinesAndHeuristicRejectsWrappedProse() {
+        val source = "fun main() {\n  val v = 1.2.3\n\n  println(v)\n}"
+        assertTrue(CodeShapeFormatter.isLikelyCodeBlock(source))
+        val lines = CodeShapeFormatter.formatCodeBlock(source)
+        assertEquals(listOf("fun main() {", "  val v = 1.2.3", "", "  println(v)", "}"), lines.map { it.text })
+        lines.forEach { assertEquals(source.substring(it.originalStart, it.originalEnd), it.text) }
+        assertFalse(CodeShapeFormatter.isLikelyCodeBlock("Let us begin.\nClass comes later."))
+    }
+
+    @Test
+    fun punctuationSplitterProtectsBackticksVersionsUrlsAndCommonAbbreviations() {
+        val source = "Use `a.b()` with v0.3.1 at https://example.test/a.b. e.g. this works. Далее рис. 2 готов."
+        val lines = CodeShapeFormatter.format(source)
+        assertSourceCoverage(source, lines)
+        assertTrue(lines.any { it.text.contains("`a.b()`") })
+        assertTrue(lines.any { it.text.contains("v0.3.1") })
+        assertTrue(lines.any { it.text.contains("https://example.test/a.b") })
+        assertTrue(lines.any { it.text.contains("e.g. this works.") })
+        assertTrue(lines.flatMap { it.tokens }.any { it.kind == CodeTokenKind.TECHNICAL && source.substring(it.start, it.end) == "`a.b()`" })
+        assertEquals(2, lines.count { it.indentLevel == 0 })
+    }
+
+    @Test
+    fun parentheticalPassDoesNotSplitCallInsideBackticks() {
+        val source = "Call `merge(left, right)` now."
+        val lines = CodeShapeFormatter.format(source)
+        assertTrue(lines.any { it.text.contains("`merge(left, right)`") })
+        assertSourceCoverage(source, lines)
+    }
+
+    @Test
+    fun sourceFallbackRecognizesFunctionBodiesButNotSentenceInitialKeywords() {
+        assertTrue(CodeShapeFormatter.isLikelyCodeBlock("fn ready() {\n    compute()\n}"))
+        assertFalse(CodeShapeFormatter.isLikelyCodeBlock("Let us start here.\nClass follows in the next chapter."))
+    }
+
+    @Test
     fun sourceSlicesCoverEveryNonWhitespaceCharacterOnceAndInOrder() {
         val source = "Доктор сказал: «Не уходи, потому что 3.14 важно!». Он (тихо) остался — несмотря на дождь."
         val lines = CodeShapeFormatter.format(source)

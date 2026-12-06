@@ -1,7 +1,7 @@
 package com.ozvuchka.app.ui
 
 /** Token offsets are half-open offsets in the original paragraph. */
-enum class CodeTokenKind { HEADING_PREFIX, CONJUNCTION, NEGATION, NUMBER, QUOTE, PARENTHETICAL }
+enum class CodeTokenKind { HEADING_PREFIX, CONJUNCTION, NEGATION, NUMBER, QUOTE, PARENTHETICAL, TECHNICAL }
 data class CodeToken(val start: Int, val end: Int, val kind: CodeTokenKind)
 data class CodeShapeLine(
     val text: String,
@@ -16,6 +16,42 @@ data class CodeShapeLine(
 
 /** Formats prose as source-preserving logical lines. */
 object CodeShapeFormatter {
+    private val codeSignal = Regex("^\\s*(?:def\\s+\\w+\\s*\\(|class\\s+\\w+(?:\\s*[{(:]|\\s*$)|(?:fn|func|fun|val|var|const|let)\\s+\\w+\\s*[:=(]|return\\s+\\S|import\\s+[\\w.]+|SELECT\\s+.+\\s+FROM\\b|#include\\s+<)|(?:->|=>|::|(?<!:)//|;\\s*$|\\{\\s*$|^\\s*})")
+
+    /** Conservative fallback for multiline source copied from a PDF or older importer. */
+    fun isLikelyCodeBlock(text: String): Boolean {
+        val lines = text.replace("\r\n", "\n").replace('\r', '\n').lines().filter(String::isNotBlank)
+        if (lines.size < 2) return false
+        val signals = lines.count { codeSignal.containsMatchIn(it) }
+        val indented = lines.count { it.firstOrNull()?.isWhitespace() == true }
+        return signals >= 2 || (signals >= 1 && indented >= 1 && lines.size >= 3)
+    }
+
+    /** One source line per result; offsets point into [text] and empty lines remain represented. */
+    fun formatCodeBlock(text: String): List<CodeShapeLine> {
+        if (text.isEmpty()) return emptyList()
+        val result = mutableListOf<CodeShapeLine>()
+        var start = 0
+        while (start <= text.length) {
+            val end = text.indexOf('\n', start).let { if (it < 0) text.length else it }
+            val line = text.substring(start, end)
+            val tokens = mutableListOf<CodeToken>()
+            val protected = Regex("\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*'|//.*$|#.*$|/\\*.*?\\*/").findAll(line).toList()
+            protected.filter { line.startsWith("//", it.range.first) ||
+                (line.startsWith("#", it.range.first) && !line.startsWith("#include", it.range.first, ignoreCase = true)) ||
+                line.startsWith("/*", it.range.first) }
+                .forEach { tokens += CodeToken(start + it.range.first, start + it.range.last + 1, CodeTokenKind.PARENTHETICAL) }
+            fun protectedAt(index: Int) = protected.any { index in it.range }
+            Regex("\\b\\d+(?:\\.\\d+)*\\b").findAll(line).filterNot { protectedAt(it.range.first) }
+                .forEach { tokens += CodeToken(start + it.range.first, start + it.range.last + 1, CodeTokenKind.NUMBER) }
+            Regex("\\b(?:def|class|fn|func|val|var|const|let|return|import|SELECT|FROM|WHERE|if|else|for|while|fun)\\b").findAll(line).filterNot { protectedAt(it.range.first) }
+                .forEach { tokens += CodeToken(start + it.range.first, start + it.range.last + 1, CodeTokenKind.TECHNICAL) }
+            result += CodeShapeLine(line, 0, start, end, tokens = tokens)
+            if (end == text.length) break
+            start = end + 1
+        }
+        return result
+    }
     private val conjunctions = setOf(
         "и", "а", "но", "или", "либо", "да", "однако", "зато", "поэтому", "чтобы", "потому", "что", "так", "как",
         "если", "когда", "пока", "хотя", "который", "которая", "которое", "которые", "где", "куда", "откуда", "словно",
@@ -29,13 +65,17 @@ object CodeShapeFormatter {
     )
     private val prepositions = setOf("в", "на", "с", "к", "от", "из", "для", "через", "перед", "после", "под", "над", "между", "in", "on", "at", "for", "with", "from", "into", "through", "about", "without", "before", "after")
     private val wordRegex = Regex("[\\p{L}]+(?:['’][\\p{L}]+)*", RegexOption.IGNORE_CASE)
+    private val urlRegex = Regex("(?i)(?:https?://|www\\.)\\S+")
+    private val versionRegex = Regex("(?i)\\b[v]?\\d+(?:\\.\\d+){1,}\\b")
+    private val inlineCallRegex = Regex("\\b[\\p{L}_][\\w.]*\\([^()]*\\)")
     private val numberRegex = Regex("(?<![\\p{L}])\\d+(?:[.,]\\d+)*(?:%|(?:st|nd|rd|th)|(?:-?(?:й|я|е|го|му|ом|ый|ая|ое|ые|ого|ому|ым|ых|ыми)))?", RegexOption.IGNORE_CASE)
-    private val abbreviations = setOf("mr.", "mrs.", "ms.", "dr.", "prof.", "г.", "т.д.", "т. д.", "т.п.", "т. п.", "т.е.", "т. е.")
+    private val abbreviations = setOf("mr.", "mrs.", "ms.", "dr.", "prof.", "e.g.", "i.e.", "etc.", "vs.", "fig.", "eq.", "al.", "no.", "г.", "рис.", "табл.", "гл.", "см.", "ст.", "ср.", "т.д.", "т. д.", "т.п.", "т. п.", "т.е.", "т. е.")
     private val quotePairs = mapOf('«' to '»', '“' to '”', '"' to '"')
     private val attributionWords = setOf("сказал", "сказала", "сказали", "спросил", "спросила", "ответил", "ответила", "прошептал", "прошептала", "крикнул", "крикнула", "подумал", "подумала", "said", "asked", "replied", "whispered", "shouted")
 
     fun format(text: String, heading: Boolean = false, maxLineLength: Int = 64): List<CodeShapeLine> {
         if (text.isEmpty()) return emptyList()
+        if (isLikelyCodeBlock(text)) return formatCodeBlock(text)
         val sourceHeading = Regex("^\\s*#{1,2}\\s+").find(text)?.value
         val hasSourceMarker = sourceHeading != null
         val isHeading = heading || hasSourceMarker
@@ -72,6 +112,34 @@ object CodeShapeFormatter {
     private data class Span(val start: Int, val end: Int, val parenthetical: Boolean)
     private data class Segment(val start: Int, val end: Int, val indent: Int)
     private data class Cut(val offset: Int, val indent: Int, val force: Boolean = false)
+
+    private fun pairedBacktickRanges(text: String, start: Int, end: Int): List<IntRange> {
+        val result = mutableListOf<IntRange>()
+        var open = text.indexOf('`', start)
+        while (open >= 0 && open < end) {
+            val close = text.indexOf('`', open + 1)
+            if (close < 0 || close >= end) break
+            result += open..close
+            open = text.indexOf('`', close + 1)
+        }
+        return result
+    }
+
+    private fun insideBackticks(text: String, index: Int, start: Int = 0, end: Int = text.length): Boolean {
+        return pairedBacktickRanges(text, start, end).any { index in it }
+    }
+
+    private fun protectedInlineRanges(text: String, start: Int = 0, end: Int = text.length): List<IntRange> {
+        val source = text.substring(start, end)
+        val urls = urlRegex.findAll(source).mapNotNull { match ->
+            var last = match.range.last
+            while (last >= match.range.first && source[last] in ".,;:!?)]}") last--
+            if (last < match.range.first) null else match.range.first + start..last + start
+        }
+        return (urls +
+            versionRegex.findAll(source).map { it.range.first + start..it.range.last + start } +
+            inlineCallRegex.findAll(source).map { it.range.first + start..it.range.last + start }).toList()
+    }
 
     private fun addLine(
         text: String,
@@ -111,9 +179,11 @@ object CodeShapeFormatter {
 
     private fun splitParentheticals(text: String): List<Span> {
         val result = mutableListOf<Span>()
+        val protected = pairedBacktickRanges(text, 0, text.length) + protectedInlineRanges(text)
         var plainStart = 0
         var i = 0
         while (i < text.length) {
+            if (protected.any { i in it }) { i++; continue }
             if (text[i] != '(') { i++; continue }
             var depth = 1
             var close = i + 1
@@ -134,10 +204,12 @@ object CodeShapeFormatter {
 
     private fun sentenceRanges(text: String, start: Int, end: Int): List<IntRange> {
         val result = mutableListOf<IntRange>()
+        val codeRanges = pairedBacktickRanges(text, start, end)
+        val protectedRanges = protectedInlineRanges(text, start, end)
         var sentenceStart = start
         var i = start
         while (i < end) {
-            if (text[i] in ".!?…" && isSentenceEnd(text, i, start, end)) {
+            if (text[i] in ".!?…" && codeRanges.none { i in it } && protectedRanges.none { i in it } && isSentenceEnd(text, i, start, end)) {
                 var after = i + 1
                 while (after < end && (text[after] in "!?…»”\"'’")) after++
                 if (after > sentenceStart) result += sentenceStart until after
@@ -150,6 +222,19 @@ object CodeShapeFormatter {
     }
 
     private fun isSentenceEnd(text: String, index: Int, start: Int, end: Int): Boolean {
+        var tick = text.indexOf('`', start)
+        while (tick >= 0 && tick < end) {
+            val close = text.indexOf('`', tick + 1)
+            if (close < 0 || close >= end) break
+            if (index in tick..close) return false
+            tick = text.indexOf('`', close + 1)
+        }
+        val tokenStart = (index downTo start).firstOrNull { text[it].isWhitespace() }?.plus(1) ?: start
+        val tokenEnd = (index + 1 until end).firstOrNull { text[it].isWhitespace() } ?: end
+        val token = text.substring(tokenStart, tokenEnd)
+        val version = Regex("[vV]?\\d+(?:\\.\\d+){1,}").find(token)
+        if (token.contains("://") && index < tokenEnd - 1 && text.getOrNull(index + 1)?.isLetterOrDigit() == true) return false
+        if (version != null && index < tokenEnd - 1 && text.getOrNull(index + 1)?.isDigit() == true) return false
         if (text[index] == '.' && index > start && index + 1 < end && text[index - 1].isDigit() && (text[index + 1].isDigit() || text[index + 1] == ',')) return false
         if (text[index] == '.') {
             var wordStart = index
@@ -173,10 +258,13 @@ object CodeShapeFormatter {
         val words = wordRegex.findAll(text.substring(start, end)).toList()
         val lowered = words.map { it.value.lowercase() }
         val cuts = mutableListOf<Cut>()
+        val codeRanges = pairedBacktickRanges(text, start, end)
+        val protectedRanges = protectedInlineRanges(text, start, end)
         var nesting = 0
         var currentIndent = 0
         var i = start
         while (i < end) {
+            if (codeRanges.any { i in it } || protectedRanges.any { i in it }) { i++; continue }
             when (text[i]) {
                 '(' -> nesting++
                 ')' -> nesting = (nesting - 1).coerceAtLeast(0)
@@ -200,6 +288,7 @@ object CodeShapeFormatter {
         for (wordIndex in words.indices) {
             val word = lowered[wordIndex]
             val absolute = start + words[wordIndex].range.first
+            if (codeRanges.any { absolute in it } || protectedRanges.any { absolute in it }) continue
             val phraseEnd = multiwordConjunctions.firstOrNull { phrase ->
                 val parts = phrase.split(' ')
                 parts.indices.all { partIndex -> lowered.getOrNull(wordIndex + partIndex) == parts[partIndex] }
@@ -251,7 +340,8 @@ object CodeShapeFormatter {
             while (partEnd - partStart > maxLength) {
                 val viable = words.filter {
                     val position = start + it.range.first
-                    position > partStart + 20 && position < partEnd - 1 && position <= partStart + maxLength
+                    position > partStart + 20 && position < partEnd - 1 && position <= partStart + maxLength &&
+                        codeRanges.none { position in it } && protectedRanges.none { range -> position in range }
                 }
                 val candidate = viable.lastOrNull { it.value.lowercase() in conjunctions || it.value.lowercase() in prepositions } ?: viable.lastOrNull()
                 if (candidate == null) break
@@ -310,8 +400,17 @@ object CodeShapeFormatter {
         for (quote in quotes) tokens += CodeToken(quote.first, quote.last + 1, CodeTokenKind.QUOTE)
         fun quoted(offset: Int) = quotes.any { offset in it }
 
+        val protectedTerms = protectedInlineRanges(text)
         for (match in numberRegex.findAll(text)) {
-            if (!quoted(match.range.first)) tokens += CodeToken(match.range.first, match.range.last + 1, CodeTokenKind.NUMBER)
+            if (!quoted(match.range.first) && !insideBackticks(text, match.range.first) &&
+                protectedTerms.none { match.range.first in it }) tokens += CodeToken(match.range.first, match.range.last + 1, CodeTokenKind.NUMBER)
+        }
+        val backtickRanges = Regex("`[^`]*`").findAll(text).map { it.range }.toList()
+        backtickRanges.forEach { range -> tokens += CodeToken(range.first, range.last + 1, CodeTokenKind.TECHNICAL) }
+        val identifiers = Regex("(?<![\\p{L}\\d_])(?:[A-Z][A-Z0-9_]{2,}|[a-z][A-Za-z0-9]*[A-Z][A-Za-z0-9]*|[a-zA-Z]+_[a-zA-Z0-9_]+)(?![\\p{L}\\d_])")
+        for (match in identifiers.findAll(text)) {
+            if (backtickRanges.none { match.range.first in it } && !quoted(match.range.first))
+                tokens += CodeToken(match.range.first, match.range.last + 1, CodeTokenKind.TECHNICAL)
         }
         val words = wordRegex.findAll(text).toList()
         val lower = words.map { it.value.lowercase() }
