@@ -184,6 +184,8 @@ data class ReaderJump(val id: Long, val chapter: Int, val paragraph: Int, val of
 data class PronunciationUi(val word: String, val spoken: String, val everyBook: Boolean)
 
 interface ReaderActions {
+    /** Reader audio mode can let the screen sleep while narration continues. */
+    fun audioModeChanged(active: Boolean) = Unit
     fun back()
 
     /** Opens chapter [index] at [progress] of it: 0 is its start, 1 its last page. */
@@ -242,6 +244,13 @@ interface ReaderActions {
     fun setCharacterVoice(name: String, voice: VoiceChoice?) = Unit
     fun previewVoice(language: String, voice: VoiceChoice) = Unit
     fun openBrowserForNextChapter(url: String) = Unit
+}
+
+/** Remaining source characters from each paragraph, computed once per chapter snapshot. */
+internal fun remainingCharacterSuffixes(paragraphs: List<String>): IntArray {
+    val suffixes = IntArray(paragraphs.size + 1)
+    for (index in paragraphs.indices.reversed()) suffixes[index] = suffixes[index + 1] + paragraphs[index].length
+    return suffixes
 }
 
 /** Voice settings for both languages, downloads and installed system engines. */

@@ -50,6 +50,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -149,6 +152,13 @@ class MainActivity : ComponentActivity() {
             val snackbars = remember { SnackbarHostState() }
             val systemDark = isSystemInDarkTheme()
             val book = vm.currentBook
+            var readerAudioMode by remember { mutableStateOf(false) }
+            val screenReaderActions = remember {
+                object : ReaderActions by readerActions {
+                    override fun audioModeChanged(active: Boolean) { readerAudioMode = active }
+                }
+            }
+            val shouldKeepScreenOn = book != null && vm.keepScreenOn && !readerAudioMode
             val dark = when {
                 book != null -> vm.readerTheme.isDark
                 vm.appTheme == AppThemeMode.LIGHT -> false
@@ -183,7 +193,7 @@ class MainActivity : ComponentActivity() {
                     if (window.attributes.screenBrightness != wanted) {
                         window.attributes = window.attributes.apply { screenBrightness = wanted }
                     }
-                    if (book != null && vm.keepScreenOn) {
+                    if (shouldKeepScreenOn) {
                         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     } else {
                         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -207,7 +217,7 @@ class MainActivity : ComponentActivity() {
                         }
                         ReaderScreen(
                             state = vm.readerState(book, systemBrightness()),
-                            actions = readerActions,
+                            actions = screenReaderActions,
                             pageTurns = vm.pageTurns,
                             initialAudioMode = openAudio,
                         )

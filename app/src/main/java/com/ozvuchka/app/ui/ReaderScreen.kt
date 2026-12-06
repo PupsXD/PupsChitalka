@@ -295,9 +295,15 @@ fun ReaderScreen(
     val currentState by rememberUpdatedState(state)
     var audioMode by rememberSaveable(state.bookId) { mutableStateOf(initialAudioMode) }
     LaunchedEffect(initialAudioMode) { if (initialAudioMode) audioMode = true }
+    LaunchedEffect(audioMode) { currentActions.audioModeChanged(audioMode) }
     var chromeVisible by rememberSaveable { mutableStateOf(true) }
     LaunchedEffect(chromeVisible, audioMode) { currentActions.chromeVisibilityChanged(chromeVisible || audioMode) }
-    DisposableEffect(Unit) { onDispose { currentActions.chromeVisibilityChanged(true) } }
+    DisposableEffect(Unit) {
+        onDispose {
+            currentActions.chromeVisibilityChanged(true)
+            currentActions.audioModeChanged(false)
+        }
+    }
     var showSettings by rememberSaveable { mutableStateOf(false) }
     var showContents by rememberSaveable { mutableStateOf(false) }
     var showSearch by rememberSaveable { mutableStateOf(false) }
@@ -995,16 +1001,7 @@ private fun PageContent(
     onLayout: (Int, LayoutCoordinates?, TextLayoutResult?) -> Unit,
 ) {
     val density = LocalDensity.current
-    val codeGutterWidth = remember(state.typography.codeFormat, state.typography.codeLineNumbers, state.paragraphs, state.styles) {
-        if (!state.typography.codeFormat || !state.typography.codeLineNumbers) 0
-        else {
-            val count = view.paragraphs.mapIndexed { index, text ->
-                if (view.styles[index]?.kind in setOf(ParagraphKind.IMAGE, ParagraphKind.TABLE_ROW, ParagraphKind.TABLE_HEADER)) 0
-                else CodeShapeFormatter.format(text).size
-            }.sum().coerceAtLeast(1)
-            count
-        }
-    }
+    val codeGutterWidth = if (state.typography.codeFormat && state.typography.codeLineNumbers) page.codeLineCount.coerceAtLeast(1) else 0
     Column(Modifier.fillMaxSize()) {
         Column(Modifier.weight(1f).fillMaxWidth()) {
             if (page.hasHeading) {
@@ -2226,8 +2223,9 @@ private fun ReaderScrollView(
     actions: ReaderActions,
 ) {
     key(state.bookId, state.chapterIndex) {
-    val shapedLines = remember(state.paragraphs, state.styles) {
-        state.paragraphs.mapIndexed { i, p ->
+    val shapedLines = remember(state.paragraphs, state.styles, state.typography.codeFormat) {
+        if (!state.typography.codeFormat) emptyList()
+        else state.paragraphs.mapIndexed { i, p ->
             if (state.styles[i]?.kind in setOf(ParagraphKind.IMAGE, ParagraphKind.TABLE_ROW, ParagraphKind.TABLE_HEADER)) emptyList()
             else CodeShapeFormatter.format(p, heading = state.styles[i]?.kind in setOf(ParagraphKind.HEADING, ParagraphKind.SUBHEADING))
         }
@@ -2292,16 +2290,7 @@ private fun ReaderScrollView(
         val sourceOffset = geometry.block.startOffset +
             (displayOffset - prefixLength).coerceIn(0, geometry.block.visibleLength)
         val paragraphIndex = geometry.block.paragraphIndex
-        val normalizedOffset = if (!state.typography.codeFormat && paragraphIndex in state.paragraphs.indices) {
-            val lines = shapedLines[paragraphIndex]
-            val line = lines.firstOrNull { sourceOffset in it.originalStart until it.originalEnd }
-                ?: lines.firstOrNull { it.originalStart >= sourceOffset }
-                ?: lines.lastOrNull()
-            line?.originalStart ?: sourceOffset
-        } else {
-            sourceOffset
-        }
-        val anchor = paragraphIndex to normalizedOffset
+        val anchor = paragraphIndex to sourceOffset
         if (sourceReadingAnchor != anchor) sourceReadingAnchor = anchor
     }
     val updateSourceAnchorLatest by rememberUpdatedState { updateSourceAnchor() }
@@ -2338,6 +2327,7 @@ private fun ReaderScrollView(
         )
     }
     val codeGutter = codeLines.sumOf { it.size }.coerceAtLeast(1)
+    val remainingByParagraph = remember(state.paragraphs) { remainingCharacterSuffixes(state.paragraphs) }
 
     fun listItemForSource(paragraphIndex: Int, sourceOffset: Int = 0): Int {
         if (paragraphIndex < 0) return 0
@@ -2345,7 +2335,7 @@ private fun ReaderScrollView(
         val paragraph = paragraphIndex.coerceIn(0, (state.paragraphs.size - 1).coerceAtLeast(0))
         val lines = shapedLines.getOrNull(paragraph).orEmpty()
         val targetLine = if (state.typography.codeFormat && lines.isNotEmpty()) {
-            lines.indices.minBy { lineIndex ->
+            lines.indexOfFirst { sourceOffset == it.originalStart }.takeIf { it >= 0 } ?: lines.indices.minBy { lineIndex ->
                 val line = lines[lineIndex]
                 when {
                     sourceOffset < line.originalStart -> line.originalStart - sourceOffset
@@ -2373,7 +2363,14 @@ private fun ReaderScrollView(
                 previousScrollTypography = state.typography
                 return@LaunchedEffect
             }
-            listState.scrollToItem(listItemForSource(anchor.first, anchor.second))
+            val enteringCodeShape = state.typography.codeFormat && !previousScrollTypography.codeFormat
+            val restoreOffset = if (enteringCodeShape && anchor.first in shapedLines.indices) {
+                val lines = shapedLines[anchor.first]
+                (lines.firstOrNull { anchor.second in it.originalStart until it.originalEnd }
+                    ?: lines.firstOrNull { it.originalStart >= anchor.second }
+                    ?: lines.lastOrNull())?.originalStart ?: anchor.second
+            } else anchor.second
+            listState.scrollToItem(listItemForSource(anchor.first, restoreOffset))
             repeat(3) { withFrameNanos { } }
             val textGeometry = scrollTextGeometry.values.asSequence()
                 .filter { geometry ->
@@ -2384,15 +2381,16 @@ private fun ReaderScrollView(
                     val start = geometry.block.startOffset
                     val end = start + geometry.block.visibleLength
                     when {
-                        anchor.second < start -> start - anchor.second
-                        anchor.second > end -> anchor.second - end
+                        start == restoreOffset -> -1
+                        restoreOffset < start -> start - restoreOffset
+                        restoreOffset > end -> restoreOffset - end
                         else -> 0
                     }
                 }
             val listTop = listCoordinates?.takeIf { it.isAttached }?.positionInRoot()?.y
             if (textGeometry != null && listTop != null) {
                 val prefixLength = textGeometry.block.codeHeading?.length?.plus(1) ?: 0
-                val localOffset = (anchor.second - textGeometry.block.startOffset + prefixLength)
+                val localOffset = (restoreOffset - textGeometry.block.startOffset + prefixLength)
                     .coerceIn(0, textGeometry.layout.layoutInput.text.length)
                 val line = textGeometry.layout.getLineForOffset(localOffset)
                 val targetY = textGeometry.coordinates.positionInRoot().y + textGeometry.layout.getLineTop(line)
@@ -2424,7 +2422,7 @@ private fun ReaderScrollView(
                 }
                 val paragraph = if (itemIndex == 0) 0 else latestScrollEntries.getOrNull(itemIndex - 1)?.paragraphIndex
                     ?: (state.paragraphs.size - 1).coerceAtLeast(0)
-                val remaining = state.paragraphs.drop(paragraph).sumOf { it.length }
+                val remaining = remainingByParagraph[paragraph.coerceIn(0, state.paragraphs.size)]
                 onPositionUpdate(paragraph, remaining)
             }
     }

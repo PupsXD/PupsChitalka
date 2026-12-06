@@ -119,6 +119,8 @@ internal class VoskTts(
     private fun options(cache: File? = null): OrtSession.SessionOptions = OrtSession.SessionOptions().apply {
         setIntraOpNumThreads(threads)
         setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+        runCatching { addConfigEntry("session.intra_op.allow_spinning", "0") }
+        runCatching { addConfigEntry("session.inter_op.allow_spinning", "0") }
         if (cache != null) {
             // Saving needs the same options at load time; when the runtime cannot, the model is still usable.
             try {

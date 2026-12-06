@@ -28,6 +28,8 @@ internal data class ReaderPage(
     val hasHeading: Boolean,
     /** Characters on the page; used for reading-time estimates. */
     val characters: Int,
+    /** Total formatted code lines in the chapter, used to keep the gutter stable across pages. */
+    val codeLineCount: Int = 0,
 )
 
 /**
@@ -228,10 +230,11 @@ internal fun paginateChapter(
     val constraints = Constraints(maxWidth = width)
     val available = heightPx.coerceAtLeast(1)
     val paragraphGap = ReaderRhythm.paragraphGapPx(typography, density)
-    val codeTextLineCount = if (typography.codeFormat) paragraphs.mapIndexed { index, text ->
-        if (styles[index]?.kind in setOf(ParagraphKind.IMAGE, ParagraphKind.TABLE_ROW, ParagraphKind.TABLE_HEADER)) 0
-        else CodeShapeFormatter.format(text).size
-    }.sum() else 0
+    val formattedParagraphs = if (typography.codeFormat) paragraphs.mapIndexed { index, text ->
+        if (styles[index]?.kind in setOf(ParagraphKind.IMAGE, ParagraphKind.TABLE_ROW, ParagraphKind.TABLE_HEADER)) emptyList()
+        else CodeShapeFormatter.format(text, heading = styles[index]?.kind in setOf(ParagraphKind.HEADING, ParagraphKind.SUBHEADING))
+    } else emptyList()
+    val codeTextLineCount = formattedParagraphs.sumOf { it.size }
     val gutterPx = if (typography.codeFormat && typography.codeLineNumbers) with(density) {
         codeLineGutterDp(typography, codeTextLineCount + 2).dp.roundToPx()
     } else 0
@@ -275,7 +278,7 @@ internal fun paginateChapter(
 
     fun nextPage(paragraph: Int, offset: Int) {
         if (blocks.isNotEmpty() || showHeading) {
-            result += ReaderPage(blocks.toList(), pageStart, showHeading, pageCharacters)
+            result += ReaderPage(blocks.toList(), pageStart, showHeading, pageCharacters, codeTextLineCount)
         }
         blocks = mutableListOf()
         showHeading = false
@@ -356,10 +359,7 @@ internal fun paginateChapter(
                 val sceneBreak = source.isBlank() && style == null
                 if (source.isBlank() && !sceneBreak) continue
                 if (typography.codeFormat && !sceneBreak) {
-                    val codeLines = CodeShapeFormatter.format(
-                        source,
-                        heading = kind == ParagraphKind.HEADING || kind == ParagraphKind.SUBHEADING,
-                    )
+                    val codeLines = formattedParagraphs[paragraphIndex]
                     for (line in codeLines) {
                         codeLineNumber++
                         val codeStyle = codeShapeTextStyle(typography)
@@ -477,7 +477,7 @@ internal fun paginateChapter(
         }
     }
     if (result.size < maxPages && (blocks.isNotEmpty() || showHeading || result.isEmpty())) {
-        result += ReaderPage(blocks.toList(), pageStart, showHeading, pageCharacters)
+        result += ReaderPage(blocks.toList(), pageStart, showHeading, pageCharacters, codeTextLineCount)
     }
     return result
 }

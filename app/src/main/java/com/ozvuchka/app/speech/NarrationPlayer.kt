@@ -14,6 +14,9 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
+private const val MAX_QUEUED_SEGMENTS = 8
+private const val MAX_AHEAD_SECONDS = 20
+
 /** Sentences of a book in reading order, addressed by a stable index. */
 internal interface SegmentSource {
     fun get(index: Int): SpeechSegment?
@@ -24,6 +27,36 @@ internal interface SegmentSource {
     /** True while more text may still arrive (the next web chapter is loading). */
     fun mayGrow(): Boolean = false
 }
+
+/** Shared pause/cancel gate used immediately before synthesis so a selected segment is retained. */
+internal class NarrationSynthesisGate {
+    private val lock = Object()
+    @Volatile var paused: Boolean = false
+        private set
+    @Volatile var cancelled: Boolean = false
+        private set
+
+    fun pause() { synchronized(lock) { paused = true; lock.notifyAll() } }
+    fun resume() { synchronized(lock) { paused = false; lock.notifyAll() } }
+    fun cancel() { synchronized(lock) { cancelled = true; lock.notifyAll() } }
+
+    fun awaitActive(): Boolean = synchronized(lock) {
+        while (!cancelled && paused) lock.wait(250)
+        !cancelled
+    }
+
+    fun <T> runWhenActive(action: () -> T): T? = if (awaitActive()) action() else null
+}
+
+/** Ordinary queued lookahead must stay within both limits; overlong audio uses a separate handoff. */
+internal fun narrationQueueHasRoom(queueSize: Int, queuedFrames: Long, incomingFrames: Int, sampleRate: Int): Boolean {
+    val frameLimit = sampleRate.toLong() * MAX_AHEAD_SECONDS
+    val underDuration = queuedFrames + incomingFrames <= frameLimit
+    return queueSize < MAX_QUEUED_SEGMENTS && underDuration
+}
+
+internal fun narrationNeedsDirectHandoff(incomingFrames: Int, sampleRate: Int): Boolean =
+    incomingFrames > sampleRate.toLong() * MAX_AHEAD_SECONDS
 
 /** Segments of a book from one chapter onward; later chapters are split only when reached. */
 internal class BookSegmentSource(
@@ -248,8 +281,7 @@ internal class NarrationPlayer(
             characterVoices = characterVoices,
             englishCharacterVoices = englishCharacterVoices,
         ).also {
-            it.paused = initiallyPaused
-            it.start()
+            it.start(initiallyPaused)
         }
     }
 
@@ -322,13 +354,16 @@ internal class NarrationPlayer(
         private val characterVoices: Map<String, VoiceChoice>,
         private val englishCharacterVoices: Map<String, VoiceChoice>,
     ) {
-        @Volatile var cancelled = false
-        @Volatile var paused = false
+        val cancelled: Boolean get() = synthesisGate.cancelled
+        val paused: Boolean get() = synthesisGate.paused
         @Volatile var currentIndex: Int = startIndex
 
         private val lock = Object()
+        private val synthesisGate = NarrationSynthesisGate()
         private val queue = ArrayDeque<Rendered>()
         private var queuedFrames = 0L
+        /** An indivisible segment over 20 seconds is handed directly to the writer, never queued. */
+        private var directHandoff: Rendered? = null
         private var synthesisFinished = false
         @Volatile private var outputRate = 0
         @Volatile private var track: AudioTrack? = null
@@ -340,19 +375,21 @@ internal class NarrationPlayer(
         /** Voices that failed in this session; later sentences go straight to the fallback. */
         private val brokenVoices = HashSet<VoiceChoice>()
 
-        fun start() {
+        fun start(initiallyPaused: Boolean) {
+            if (initiallyPaused) synthesisGate.pause()
             thread(name = "narration-synth", isDaemon = true) { synthesisLoop() }
             thread(name = "narration-writer", isDaemon = true) { writerLoop() }
             thread(name = "narration-monitor", isDaemon = true) { monitorLoop() }
         }
 
         fun pause() {
-            paused = true
+            synthesisGate.pause()
             runCatching { track?.pause() }
+            synchronized(lock) { lock.notifyAll() }
         }
 
         fun resume() {
-            paused = false
+            synthesisGate.resume()
             runCatching { track?.play() }
             synchronized(lock) { lock.notifyAll() }
         }
@@ -362,7 +399,7 @@ internal class NarrationPlayer(
         }
 
         fun cancel() {
-            cancelled = true
+            synthesisGate.cancel()
             synchronized(lock) { lock.notifyAll() }
             // Silence at once and unblock a writer waiting inside write(); the writer releases the track.
             track?.let { output ->
@@ -384,6 +421,7 @@ internal class NarrationPlayer(
         private fun synthesisLoop() {
             Process.setThreadPriority(Process.THREAD_PRIORITY_FOREGROUND)
             try {
+                if (!synthesisGate.awaitActive()) return
                 val pending = ArrayDeque<Pair<Int, SpeechSegment>>()
                 var nextIndex = startIndex
                 source.get(startIndex)?.let { first ->
@@ -393,23 +431,40 @@ internal class NarrationPlayer(
                 }
                 fun nextFromSource(): Pair<Int, SpeechSegment>? {
                     while (!cancelled) {
+                        if (!synthesisGate.awaitActive()) return null
                         source.get(nextIndex)?.let { return (nextIndex to it).also { nextIndex++ } }
                         // The next web chapter is on its way: wait for it rather than end the book.
                         if (!source.mayGrow()) return null
-                        Thread.sleep(300)
+                        synchronized(lock) { lock.wait(250) }
                     }
                     return null
                 }
                 while (!cancelled) {
+                    if (!synthesisGate.awaitActive()) break
+                    if (cancelled) break
                     waitForRoom()
                     if (cancelled) break
                     val (index, segment) = pending.removeFirstOrNull() ?: nextFromSource() ?: break
                     val rendered = render(index, segment) ?: continue
+                    val overlong = narrationNeedsDirectHandoff(rendered.samples.size, outputRate)
+                    var stopped = false
                     synchronized(lock) {
-                        queue.addLast(rendered)
-                        queuedFrames += rendered.samples.size
-                        lock.notifyAll()
+                        while (!cancelled && (paused || directHandoff != null ||
+                                (overlong && queue.isNotEmpty()) || (!overlong && !hasQueueRoom(rendered.samples.size)))) {
+                            lock.wait(250)
+                        }
+                        if (cancelled) {
+                            stopped = true
+                        } else if (overlong) {
+                            directHandoff = rendered
+                            lock.notifyAll()
+                        } else {
+                            queue.addLast(rendered)
+                            queuedFrames += rendered.samples.size
+                            lock.notifyAll()
+                        }
                     }
+                    if (stopped) break
                 }
             } catch (error: Throwable) {
                 if (!cancelled) fail(error.message ?: error.javaClass.simpleName)
@@ -424,14 +479,18 @@ internal class NarrationPlayer(
 
         private fun waitForRoom() {
             synchronized(lock) {
-                while (!cancelled) {
-                    val rate = outputRate
+                while (!cancelled && !paused) {
                     val full = queue.size >= MAX_QUEUED_SEGMENTS ||
-                        (rate > 0 && queuedFrames >= rate.toLong() * MAX_AHEAD_SECONDS)
+                        directHandoff != null ||
+                        (outputRate > 0 && queuedFrames >= outputRate.toLong() * MAX_AHEAD_SECONDS)
                     if (!full) return
                     lock.wait(250)
                 }
             }
+        }
+
+        private fun hasQueueRoom(incomingFrames: Int): Boolean {
+            return outputRate == 0 || narrationQueueHasRoom(queue.size, queuedFrames, incomingFrames, outputRate)
         }
 
         private fun render(index: Int, segment: SpeechSegment): Rendered? {
@@ -449,7 +508,9 @@ internal class NarrationPlayer(
             var rewrite = pronunciations.apply(segment.text, stressStyleFor(voice))
             val prosody = settings.prosodyFor(segment)
             val audio = try {
-                hub.synthesize(voice, rewrite.text, segment.language, settings, prosody, segment.role, segment.tone)
+                synthesisGate.runWhenActive {
+                    hub.synthesize(voice, rewrite.text, segment.language, settings, prosody, segment.role, segment.tone)
+                } ?: return null
             } catch (error: Exception) {
                 if (cancelled) return null
                 val fallback = narrator.takeIf { it != voice && it !in brokenVoices && hub.isAvailable(it, settings) }
@@ -464,7 +525,9 @@ internal class NarrationPlayer(
                 listener.onVoiceFallback(id, noticeText)
                 voice = fallback
                 rewrite = pronunciations.apply(segment.text, stressStyleFor(fallback))
-                hub.synthesize(fallback, rewrite.text, segment.language, settings, prosody, segment.role, segment.tone)
+                synthesisGate.runWhenActive {
+                    hub.synthesize(fallback, rewrite.text, segment.language, settings, prosody, segment.role, segment.tone)
+                } ?: return null
             }
             if (cancelled) return null
             val rate = synchronized(lock) {
@@ -527,8 +590,8 @@ internal class NarrationPlayer(
             try {
                 while (!cancelled) {
                     val item = synchronized(lock) {
-                        while (!cancelled && queue.isEmpty() && !synthesisFinished) lock.wait(250)
-                        queue.firstOrNull()
+                        while (!cancelled && queue.isEmpty() && directHandoff == null && !synthesisFinished) lock.wait(250)
+                        directHandoff ?: queue.firstOrNull()
                     }
                     if (cancelled) break
                     if (item == null) {
@@ -545,8 +608,12 @@ internal class NarrationPlayer(
                         if (cancelled) break
                     }
                     synchronized(lock) {
-                        queue.removeFirst()
-                        queuedFrames -= item.samples.size
+                        if (directHandoff !== item) {
+                            queue.removeFirst()
+                            queuedFrames -= item.samples.size
+                        } else {
+                            directHandoff = null
+                        }
                         lock.notifyAll()
                     }
                     val output = ensureTrack()
@@ -673,11 +740,18 @@ internal class NarrationPlayer(
         // ---------------------------------------------------------------- position
 
         private fun monitorLoop() {
-            var buffering = false
+            var buffering = !paused
             var spokenWord = -1
-            listener.onBufferingChanged(id, true)
-            buffering = true
+            listener.onBufferingChanged(id, buffering)
             while (!cancelled) {
+                if (paused) {
+                    if (buffering && !cancelled) {
+                        buffering = false
+                        listener.onBufferingChanged(id, false)
+                    }
+                    synchronized(lock) { while (!cancelled && paused) lock.wait() }
+                    continue
+                }
                 val output = track
                 var starving = !paused
                 if (output != null && outputRate > 0) {
@@ -702,14 +776,14 @@ internal class NarrationPlayer(
                             if (!cancelled) listener.onWordStarted(id, playing.index, mark.start, mark.end - mark.start)
                         }
                     }
-                    val finishing = synchronized(lock) { synthesisFinished && queue.isEmpty() }
+                    val finishing = synchronized(lock) { synthesisFinished && queue.isEmpty() && directHandoff == null }
                     starving = !paused && !finishing && position >= framesWritten - outputRate / 10
                 }
                 if (starving != buffering && !cancelled) {
                     buffering = starving
                     listener.onBufferingChanged(id, starving)
                 }
-                Thread.sleep(MONITOR_PERIOD_MS)
+                if (!paused) Thread.sleep(MONITOR_PERIOD_MS)
             }
         }
 
@@ -722,8 +796,6 @@ internal class NarrationPlayer(
 
     companion object {
         private const val TAG = "OzvuchkaPlayer"
-        private const val MAX_QUEUED_SEGMENTS = 24
-        private const val MAX_AHEAD_SECONDS = 60
         private const val WRITE_CHUNK = 2048
         private const val MONITOR_PERIOD_MS = 40L
     }
