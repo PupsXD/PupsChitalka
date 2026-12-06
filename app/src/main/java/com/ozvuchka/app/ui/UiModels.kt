@@ -72,6 +72,8 @@ data class ReaderTypography(
     val justify: Boolean = true,
     val paragraphIndent: Boolean = true,
     val margin: ReaderMargin = ReaderMargin.NORMAL,
+    val codeFormat: Boolean = false,
+    val codeLineNumbers: Boolean = true,
 )
 
 /** What the reader needs to know about narration of the book on screen. */

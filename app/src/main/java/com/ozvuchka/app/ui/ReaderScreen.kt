@@ -55,6 +55,7 @@ import androidx.compose.material.icons.automirrored.filled.NavigateNext
 import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
+import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.EditNote
@@ -103,6 +104,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -117,11 +119,17 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -262,6 +270,17 @@ private class PageGeometry {
     val pictures = HashMap<ParagraphStyle, LayoutCoordinates>()
 }
 
+private data class ScrollTextGeometry(
+    val block: ReaderBlock,
+    val coordinates: LayoutCoordinates,
+    val layout: TextLayoutResult,
+)
+
+private data class ScrollListEntry(
+    val paragraphIndex: Int,
+    val codeLineIndex: Int? = null,
+)
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ReaderScreen(
@@ -302,6 +321,7 @@ fun ReaderScreen(
     var pageCount by remember { mutableIntStateOf(1) }
     var charactersLeft by remember { mutableIntStateOf(0) }
     var requestedPage by remember { mutableStateOf<Int?>(null) }
+    var browsingUntil by remember(state.bookId, state.chapterIndex) { mutableLongStateOf(0L) }
     /** A page of the pager (edge pages included) that a tap asked to turn to. */
     var requestedPageIndex by remember { mutableStateOf<Int?>(null) }
     var viewerPicture by remember { mutableStateOf<ParagraphStyle?>(null) }
@@ -392,7 +412,8 @@ fun ReaderScreen(
             }
             val heightPx = with(density) {
                 constraints.maxHeight - safeInsets.calculateTopPadding().roundToPx() -
-                    safeInsets.calculateBottomPadding().roundToPx() - PageVerticalPadding.roundToPx() * 2 - footerHeight.roundToPx()
+                    safeInsets.calculateBottomPadding().roundToPx() - PageVerticalPadding.roundToPx() * 2 -
+                    (if (state.typography.codeFormat) CodeShapeChromeInset.roundToPx() else 0) - footerHeight.roundToPx()
             }
             fun layout(view: ChapterView, maxPages: Int = Int.MAX_VALUE): List<ReaderPage> =
                 layouts.pages(view, state.typography, widthPx, heightPx, maxPages) {
@@ -413,15 +434,15 @@ fun ReaderScreen(
             val previous = state.previousChapter?.let { ChapterView(it.index, it.title, chapterLabel(it.index, state.chapterCount), it.paragraphs, it.styles, it.language) }
             key(state.bookId, state.chapterIndex, state.typography, widthPx, heightPx, pages) {
                 val lead = if (previous != null) 1 else 0
-                val initialPage = lead + pages.indexOfLast { it.startsAt <= pageAnchor + 0.0001f }.coerceAtLeast(0)
+                val initialPage = lead + pages.indexOfLast { it.startsAt <= pageAnchor }.coerceAtLeast(0)
                 val pager = rememberPagerState(initialPage = initialPage) {
                     lead + pages.size + if (currentState.nextChapter != null || currentState.webChapterLoad != WebChapterLoadUi.None) 1 else 0
                 }
+                var initialPagerPagePending by remember(pager) { mutableStateOf(true) }
                 fun chapterPage(index: Int): Int? = (index - lead).takeIf { it in pages.indices }
                 // Where the previous chapter's last page starts, once it is laid out.
                 var previousLastStart by remember { mutableStateOf<Float?>(null) }
                 val dragged by pager.interactionSource.collectIsDraggedAsState()
-                var browsingUntil by remember { mutableLongStateOf(0L) }
                 LaunchedEffect(dragged) { if (dragged) browsingUntil = System.currentTimeMillis() + 8_000 }
                 LaunchedEffect(pages.size) { pageCount = pages.size }
                 LaunchedEffect(pager.currentPage, pages) {
@@ -429,7 +450,11 @@ fun ReaderScreen(
                     val page = pages[chapterIndex]
                     pageIndex = chapterIndex
                     val start = page.startsAt
-                    pageAnchor = start
+                    if (initialPagerPagePending) {
+                        initialPagerPagePending = false
+                    } else {
+                        pageAnchor = start
+                    }
                     // A bookmark quotes the page's first words, not a picture above them.
                     pageStart = (page.blocks.firstOrNull { it.text.isNotBlank() } ?: page.blocks.firstOrNull())
                         ?.let { it.paragraphIndex to it.startOffset } ?: (0 to 0)
@@ -451,14 +476,20 @@ fun ReaderScreen(
                 }
                 LaunchedEffect(requestedPage) {
                     requestedPage?.let { target ->
-                        if (target in pages.indices) pager.animateScrollToPage(lead + target)
+                        if (target in pages.indices) {
+                            browsingUntil = System.currentTimeMillis() + 8_000
+                            pager.animateScrollToPage(lead + target)
+                        }
                         requestedPage = null
                     }
                 }
                 LaunchedEffect(pageTurns) {
                     pageTurns.collect { direction ->
                         val target = (pager.currentPage + direction).coerceIn(0, pager.pageCount - 1)
-                        if (target != pager.currentPage) pager.animateScrollToPage(target)
+                        if (target != pager.currentPage) {
+                            browsingUntil = System.currentTimeMillis() + 8_000
+                            pager.animateScrollToPage(target)
+                        }
                     }
                 }
                 // A bookmark, quote or search hit asked to show a place in this chapter.
@@ -466,7 +497,7 @@ fun ReaderScreen(
                     val jump = state.jump ?: return@LaunchedEffect
                     if (jump.chapter != state.chapterIndex) return@LaunchedEffect
                     val position = positionOf(jump.paragraph, jump.offset)
-                    val target = pages.indexOfLast { it.startsAt <= position + 0.0001f }.coerceAtLeast(0)
+                    val target = pages.indexOfLast { it.startsAt <= position }.coerceAtLeast(0)
                     browsingUntil = System.currentTimeMillis() + 8_000
                     pager.scrollToPage(lead + target)
                     searchMark = jump.takeIf { it.mark != null }
@@ -487,7 +518,7 @@ fun ReaderScreen(
                         val length = state.paragraphs.getOrNull(paragraph)?.length?.coerceAtLeast(1) ?: 1
                         val position = (paragraph + followOffset.toFloat() / length) /
                             state.paragraphs.size.coerceAtLeast(1)
-                        pages.indexOfLast { it.startsAt <= position + 0.0001f }.coerceAtLeast(0)
+                        pages.indexOfLast { it.startsAt <= position }.coerceAtLeast(0)
                     }
                     if (lead + target != pager.currentPage) pager.animateScrollToPage(lead + target)
                 }
@@ -530,7 +561,12 @@ fun ReaderScreen(
                                     }
                                 }
                                 .padding(safeInsets)
-                                .padding(horizontal = margin, vertical = PageVerticalPadding),
+                                .padding(
+                                    start = margin,
+                                    end = margin,
+                                    top = PageVerticalPadding + if (state.typography.codeFormat) CodeShapeChromeInset else 0.dp,
+                                    bottom = PageVerticalPadding,
+                                ),
                         ) {
                             val shown = neighbourPage
                             if (neighbour != null && shown != null) {
@@ -657,7 +693,9 @@ fun ReaderScreen(
                                                 local.x >= -24 && local.x <= coordinates.size.width + 24
                                             if (!inside) return@firstNotNullOfOrNull null
                                             val character = info.layout?.getOffsetForPosition(Offset(local.x.coerceAtLeast(0f), local.y)) ?: 0
-                                            block.paragraphIndex to block.startOffset + character.coerceIn(0, block.visibleLength)
+                                            val prefixLength = block.codeHeading?.length?.plus(1) ?: 0
+                                            val sourceCharacter = (character - prefixLength).coerceIn(0, block.visibleLength)
+                                            block.paragraphIndex to block.startOffset + sourceCharacter
                                         }
                                         if (hit != null) {
                                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -667,7 +705,12 @@ fun ReaderScreen(
                                 )
                             }
                             .padding(safeInsets)
-                            .padding(horizontal = margin, vertical = PageVerticalPadding),
+                            .padding(
+                                start = margin,
+                                end = margin,
+                                top = PageVerticalPadding + if (state.typography.codeFormat) CodeShapeChromeInset else 0.dp,
+                                bottom = PageVerticalPadding,
+                            ),
                     ) {
                         PageContent(
                             page = page,
@@ -694,7 +737,10 @@ fun ReaderScreen(
                 }
                 LaunchedEffect(requestedPageIndex) {
                     requestedPageIndex?.let { target ->
-                        if (target in 0 until pager.pageCount) pager.animateScrollToPage(target)
+                        if (target in 0 until pager.pageCount) {
+                            browsingUntil = System.currentTimeMillis() + 8_000
+                            pager.animateScrollToPage(target)
+                        }
                         requestedPageIndex = null
                     }
                 }
@@ -716,6 +762,7 @@ fun ReaderScreen(
                 onBack = actions::back,
                 onContents = { showContents = true },
                 onSettings = { showSettings = true },
+                onCodeFormat = { actions.typographyChanged(state.typography.copy(codeFormat = !state.typography.codeFormat)) },
                 onSearch = { showSearch = true },
                 onBookmark = {
                     if (pageBookmarks.isNotEmpty()) {
@@ -948,10 +995,20 @@ private fun PageContent(
     onLayout: (Int, LayoutCoordinates?, TextLayoutResult?) -> Unit,
 ) {
     val density = LocalDensity.current
+    val codeGutterWidth = remember(state.typography.codeFormat, state.typography.codeLineNumbers, state.paragraphs, state.styles) {
+        if (!state.typography.codeFormat || !state.typography.codeLineNumbers) 0
+        else {
+            val count = view.paragraphs.mapIndexed { index, text ->
+                if (view.styles[index]?.kind in setOf(ParagraphKind.IMAGE, ParagraphKind.TABLE_ROW, ParagraphKind.TABLE_HEADER)) 0
+                else CodeShapeFormatter.format(text).size
+            }.sum().coerceAtLeast(1)
+            count
+        }
+    }
     Column(Modifier.fillMaxSize()) {
         Column(Modifier.weight(1f).fillMaxWidth()) {
             if (page.hasHeading) {
-                ChapterHeading(view.title, colors, view.label, state.typography, highlighted = live && state.narration.paragraphIndex == -1)
+                ChapterHeading(view.title, colors, view.label, state.typography, highlighted = live && state.narration.paragraphIndex == -1, codeLineCount = codeGutterWidth, theme = state.theme)
             }
             page.blocks.forEachIndexed { blockIndex, block ->
                 if (block.gapPx > 0) Spacer(Modifier.height(with(density) { block.gapPx.toDp() }))
@@ -960,6 +1017,7 @@ private fun PageContent(
                     view = view,
                     state = state,
                     colors = colors,
+                    codeGutterWidth = codeGutterWidth,
                     live = live,
                     searchMark = searchMark,
                     onPicture = onPicture,
@@ -990,7 +1048,38 @@ private fun PageContent(
 }
 
 @Composable
-private fun ChapterHeading(title: String, colors: ReadingColors, label: String, typography: ReaderTypography, highlighted: Boolean) {
+private fun ChapterHeading(
+    title: String,
+    colors: ReadingColors,
+    label: String,
+    typography: ReaderTypography,
+    highlighted: Boolean,
+    codeLineCount: Int = 0,
+    theme: ReaderTheme = ReaderTheme.SEPIA,
+) {
+    if (typography.codeFormat) {
+        val lineHeight = with(LocalDensity.current) { codeShapeTextStyle(typography).lineHeight.toDp() }
+        Column(Modifier.fillMaxWidth()) {
+            CodeShapeRow(typography, codeLineCount + 2, 1, 0, colors) { rowModifier ->
+                Box(rowModifier.background(if (highlighted) colors.highlight else colors.accent.copy(alpha = 0.06f), RoundedCornerShape(6.dp)).padding(8.dp)) {
+                    Text(
+                        buildAnnotatedString {
+                            pushStyle(SpanStyle(color = codeShapeTokenColor(CodeTokenKind.HEADING_PREFIX, theme, colors.muted)))
+                            append("#")
+                            pop()
+                            append(" $title")
+                        },
+                        color = colors.text,
+                        style = codeShapeTextStyle(typography),
+                    )
+                }
+            }
+            CodeShapeRow(typography, codeLineCount + 2, 2, 0, colors) { rowModifier ->
+                Spacer(rowModifier.height(lineHeight))
+            }
+        }
+        return
+    }
     Column {
         Text(label, color = colors.accent, style = readerLabelStyle)
         Spacer(Modifier.height(ReaderRhythm.headingGap))
@@ -1007,11 +1096,45 @@ private fun ChapterHeading(title: String, colors: ReadingColors, label: String, 
 }
 
 @Composable
+private fun CodeShapeRow(
+    typography: ReaderTypography,
+    lastLineNumber: Int,
+    lineNumber: Int?,
+    indentLevel: Int,
+    colors: ReadingColors,
+    content: @Composable (Modifier) -> Unit,
+) {
+    Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), verticalAlignment = Alignment.Top) {
+        if (typography.codeLineNumbers) Text(
+            lineNumber?.toString()?.padStart(lastLineNumber.coerceAtLeast(1).toString().length)
+                ?: " ".repeat(lastLineNumber.coerceAtLeast(1).toString().length),
+            color = colors.muted.copy(alpha = 0.85f),
+            fontFamily = FontFamily.Monospace,
+            fontSize = (typography.fontSizeSp * 0.72f).sp,
+            modifier = Modifier.width(codeLineGutterDp(typography, lastLineNumber).dp),
+        )
+        Box(
+            Modifier.width((indentLevel * 14).dp)
+                .fillMaxHeight()
+                .drawWithContent {
+                    repeat(indentLevel) { level ->
+                        val x = level * 14.dp.toPx() + 3.dp.toPx()
+                        drawLine(colors.line.copy(alpha = 0.7f), Offset(x, 0f), Offset(x, size.height), 1.dp.toPx())
+                    }
+                    drawContent()
+                },
+        )
+        content(Modifier.weight(1f))
+    }
+}
+
+@Composable
 private fun PageBlock(
     block: ReaderBlock,
     view: ChapterView,
     state: ReaderUiState,
     colors: ReadingColors,
+    codeGutterWidth: Int = 0,
     live: Boolean,
     searchMark: ReaderJump?,
     onPicture: (ParagraphStyle) -> Unit,
@@ -1031,16 +1154,33 @@ private fun PageBlock(
     }
     val sceneBreak = block.text == SCENE_BREAK
     val marked = markedText(block, view, state, colors, live, searchMark)
-    val textStyle = readerStyleFor(kind, state.typography, view.language, block.paragraphStart, centered = sceneBreak)
+    val textStyle = if (block.codeIndent != null) codeShapeTextStyle(state.typography)
+    else readerStyleFor(kind, state.typography, view.language, block.paragraphStart, centered = sceneBreak)
     val color = when {
         sceneBreak || kind == ParagraphKind.CAPTION -> colors.muted
         kind == ParagraphKind.HEADING -> colors.accent
         else -> colors.text
     }
+    val codeMarked = if (block.codeIndent != null) buildAnnotatedString {
+        append(marked)
+        block.codeTokens.forEach { token ->
+            val from = (token.start - block.startOffset).coerceIn(0, length)
+            val to = (token.end - block.startOffset).coerceIn(from, length)
+            val color = codeShapeTokenColor(token.kind, state.theme, colors.muted)
+            if (to > from) addStyle(SpanStyle(color = color, fontStyle = if (token.kind == CodeTokenKind.PARENTHETICAL) FontStyle.Italic else null), from, to)
+        }
+    } else marked
+    val displayed = if (block.codeHeading != null) buildAnnotatedString {
+        append(block.codeHeading)
+        append(" ")
+        append(codeMarked)
+    } else codeMarked
     val text = @Composable { modifier: Modifier ->
         Text(
-            marked,
-            modifier = modifier.onGloballyPositioned { onLayout(it, null) },
+            displayed,
+            modifier = modifier
+                .onGloballyPositioned { onLayout(it, null) }
+                .then(if (isNarrationCodeLine(block, state)) Modifier.semantics { stateDescription = "Читается" } else Modifier),
             color = color,
             style = textStyle,
             maxLines = block.maxLines,
@@ -1048,7 +1188,7 @@ private fun PageBlock(
             onTextLayout = { onLayout(null, it) },
         )
     }
-    if (kind == ParagraphKind.NOTE) {
+    if (kind == ParagraphKind.NOTE && block.codeIndent == null) {
         // Editorial inset card with subtle hairline border (exact ReaderInsets kept for pagination).
         Box(
             Modifier.fillMaxWidth()
@@ -1065,6 +1205,17 @@ private fun PageBlock(
                 ),
             )
         }
+    } else if (block.codeIndent != null) {
+        val codeContent: @Composable (Modifier) -> Unit = { outer ->
+            CodeShapeRow(state.typography, codeGutterWidth + 2, block.codeLineNumber, block.codeIndent, colors) { inner ->
+                text(inner.then(outer))
+            }
+        }
+        if (kind == ParagraphKind.NOTE) {
+            Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(colors.accent.copy(alpha = 0.055f)).border(1.dp, colors.line, RoundedCornerShape(10.dp))) {
+                codeContent(Modifier.padding(start = ReaderInsets.noteStart, end = ReaderInsets.noteEnd, top = ReaderInsets.noteVertical, bottom = ReaderInsets.noteVertical))
+            }
+        } else codeContent(Modifier.fillMaxWidth())
     } else {
         text(Modifier.fillMaxWidth())
     }
@@ -1113,6 +1264,13 @@ private fun markedText(
             if (to > from) addStyle(SpanStyle(background = colors.wordHighlight, fontWeight = FontWeight.SemiBold), from, to)
         }
     }
+}
+
+private fun isNarrationCodeLine(block: ReaderBlock, state: ReaderUiState): Boolean {
+    if (block.codeIndent == null || state.narration.paragraphIndex != block.paragraphIndex) return false
+    val start = state.narration.textOffset
+    val end = start + state.narration.textLength.coerceAtLeast(1)
+    return start < block.startOffset + block.visibleLength && end > block.startOffset
 }
 
 /** A picture at the size pagination gave it; a long press or the corner button opens it full screen. */
@@ -1292,6 +1450,7 @@ private fun ReaderTopBar(
     onBack: () -> Unit,
     onContents: () -> Unit,
     onSettings: () -> Unit,
+    onCodeFormat: () -> Unit,
     onSearch: () -> Unit,
     onBookmark: () -> Unit,
 ) {
@@ -1331,6 +1490,16 @@ private fun ReaderTopBar(
                 }
                 IconButton(onClick = onSearch) {
                     Icon(Icons.Filled.Search, contentDescription = "Поиск по книге", tint = colors.accent)
+                }
+                IconButton(
+                    onClick = onCodeFormat,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (state.typography.codeFormat) colors.accent.copy(alpha = 0.16f) else Color.Transparent)
+                        .border(if (state.typography.codeFormat) 1.dp else 0.dp, if (state.typography.codeFormat) colors.accent else Color.Transparent, RoundedCornerShape(10.dp))
+                        .semantics { selected = state.typography.codeFormat; contentDescription = "Формат кода" },
+                ) {
+                    Icon(Icons.Filled.Code, contentDescription = "Формат кода", tint = if (state.typography.codeFormat) colors.accent else colors.muted)
                 }
                 IconButton(onClick = onContents) {
                     Icon(Icons.AutoMirrored.Filled.List, contentDescription = "Оглавление", tint = colors.accent)
@@ -1804,6 +1973,20 @@ private fun ReaderSettingsSheet(
                 }
             }
             item {
+                ToggleRow(
+                    title = "Формат кода (СДВГ)",
+                    subtitle = "Строки, отступы и подсветка смысла как в редакторе кода",
+                    checked = typography.codeFormat,
+                    onChange = { actions.typographyChanged(typography.copy(codeFormat = it)) },
+                )
+                if (typography.codeFormat) ToggleRow(
+                    title = "Номера строк",
+                    subtitle = "Нумерация в левом поле как в IDE",
+                    checked = typography.codeLineNumbers,
+                    onChange = { actions.typographyChanged(typography.copy(codeLineNumbers = it)) },
+                )
+            }
+            item {
                 SettingsLabel("Тема")
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ThemeChoice("Светлая", ReaderTheme.LIGHT, state.theme, actions::themeChanged, Modifier.weight(1f))
@@ -2043,17 +2226,190 @@ private fun ReaderScrollView(
     actions: ReaderActions,
 ) {
     key(state.bookId, state.chapterIndex) {
+    val shapedLines = remember(state.paragraphs, state.styles) {
+        state.paragraphs.mapIndexed { i, p ->
+            if (state.styles[i]?.kind in setOf(ParagraphKind.IMAGE, ParagraphKind.TABLE_ROW, ParagraphKind.TABLE_HEADER)) emptyList()
+            else CodeShapeFormatter.format(p, heading = state.styles[i]?.kind in setOf(ParagraphKind.HEADING, ParagraphKind.SUBHEADING))
+        }
+    }
+    val codeLines = if (state.typography.codeFormat) shapedLines else emptyList()
+    val codeLineNumberStarts = remember(codeLines) {
+        codeLines.runningFold(3) { nextNumber, lines -> nextNumber + lines.size }.dropLast(1)
+    }
+    val scrollEntries = remember(codeLines, state.paragraphs.size) {
+        buildList {
+            state.paragraphs.indices.forEach { paragraphIndex ->
+                val lines = codeLines.getOrNull(paragraphIndex).orEmpty()
+                if (lines.isEmpty()) add(ScrollListEntry(paragraphIndex))
+                else lines.indices.forEach { lineIndex -> add(ScrollListEntry(paragraphIndex, lineIndex)) }
+            }
+        }
+    }
     val initialParagraph = remember(state.bookId, state.chapterIndex) {
         (state.chapterProgress * state.paragraphs.size).toInt().coerceIn(0, state.paragraphs.size)
     }
-    val initialItem = if (initialParagraph > 0) initialParagraph + 1 else 0
+    val initialItem = when {
+        initialParagraph == state.paragraphs.size && initialParagraph > 0 -> scrollEntries.size + 1
+        initialParagraph > 0 -> 1 + scrollEntries.indexOfFirst { it.paragraphIndex == initialParagraph }.coerceAtLeast(0)
+        else -> 0
+    }
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = initialItem)
     val density = LocalDensity.current
+    val scrollTextGeometry = remember { mutableMapOf<Pair<Int, Int>, ScrollTextGeometry>() }
+    var listCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var sourceReadingAnchor by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    var previousScrollTypography by remember { mutableStateOf(state.typography) }
+
+    fun updateSourceAnchor() {
+        if (state.typography != previousScrollTypography) return
+        if (listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0) {
+            sourceReadingAnchor = -1 to 0
+            return
+        }
+        val listTop = listCoordinates?.takeIf { it.isAttached }?.positionInRoot()?.y ?: return
+        val viewportTop = listTop + with(density) {
+            safeInsets.calculateTopPadding().toPx() + 28.dp.toPx() +
+                if (state.typography.codeFormat) CodeShapeChromeInset.toPx() else 0f
+        }
+        val viewportBottom = listTop + (listCoordinates?.size?.height ?: 0) - with(density) {
+            safeInsets.calculateBottomPadding().toPx() + 96.dp.toPx()
+        }
+        val visible = scrollTextGeometry.values.asSequence()
+            .filter { it.coordinates.isAttached }
+            .map { it to it.coordinates.positionInRoot().y }
+            .filter { (geometry, top) ->
+                top + geometry.coordinates.size.height > viewportTop && top < viewportBottom
+            }
+            .minByOrNull { (_, top) -> maxOf(top, viewportTop) }
+        if (visible == null) {
+            sourceReadingAnchor = null
+            return
+        }
+        val (geometry, top) = visible
+        val localY = (viewportTop - top).coerceIn(0f, geometry.coordinates.size.height.toFloat())
+        val displayOffset = geometry.layout.getOffsetForPosition(Offset(0f, localY))
+        val prefixLength = geometry.block.codeHeading?.length?.plus(1) ?: 0
+        val sourceOffset = geometry.block.startOffset +
+            (displayOffset - prefixLength).coerceIn(0, geometry.block.visibleLength)
+        val paragraphIndex = geometry.block.paragraphIndex
+        val normalizedOffset = if (!state.typography.codeFormat && paragraphIndex in state.paragraphs.indices) {
+            val lines = shapedLines[paragraphIndex]
+            val line = lines.firstOrNull { sourceOffset in it.originalStart until it.originalEnd }
+                ?: lines.firstOrNull { it.originalStart >= sourceOffset }
+                ?: lines.lastOrNull()
+            line?.originalStart ?: sourceOffset
+        } else {
+            sourceOffset
+        }
+        val anchor = paragraphIndex to normalizedOffset
+        if (sourceReadingAnchor != anchor) sourceReadingAnchor = anchor
+    }
+    val updateSourceAnchorLatest by rememberUpdatedState { updateSourceAnchor() }
+    val latestScrollEntries by rememberUpdatedState(scrollEntries)
+
+    val onScrollTextGeometry: (ReaderBlock, LayoutCoordinates, TextLayoutResult) -> Unit = { block, coordinates, layout ->
+        val anchor = sourceReadingAnchor
+        val restoring = state.typography != previousScrollTypography
+        val listTop = listCoordinates?.takeIf { it.isAttached }?.positionInRoot()?.y
+        val viewportTop = listTop?.plus(with(density) {
+            safeInsets.calculateTopPadding().toPx() + 28.dp.toPx() +
+                if (state.typography.codeFormat) CodeShapeChromeInset.toPx() else 0f
+        })
+        val viewportBottom = listTop?.plus(listCoordinates?.size?.height?.toFloat() ?: 0f)?.minus(with(density) {
+            safeInsets.calculateBottomPadding().toPx() + 96.dp.toPx()
+        })
+        val textTop = coordinates.positionInRoot().y
+        val intersectsViewport = viewportTop != null && viewportBottom != null &&
+            textTop + coordinates.size.height > viewportTop && textTop < viewportBottom
+        if (restoring && anchor != null && block.paragraphIndex == anchor.first) {
+            scrollTextGeometry[block.paragraphIndex to block.startOffset] = ScrollTextGeometry(block, coordinates, layout)
+        } else if (!restoring && intersectsViewport) {
+            scrollTextGeometry[block.paragraphIndex to block.startOffset] = ScrollTextGeometry(block, coordinates, layout)
+        } else {
+            scrollTextGeometry.remove(block.paragraphIndex to block.startOffset)
+        }
+        scrollTextGeometry.entries.removeAll { (_, geometry) -> !geometry.coordinates.isAttached }
+        if (!restoring) updateSourceAnchor()
+    }
     val currentView = remember(state.chapterIndex, state.chapterTitle, state.chapterCount, state.paragraphs, state.styles, state.language) {
         ChapterView(
             state.chapterIndex, state.chapterTitle, chapterLabel(state.chapterIndex, state.chapterCount),
             state.paragraphs, state.styles, state.language,
         )
+    }
+    val codeGutter = codeLines.sumOf { it.size }.coerceAtLeast(1)
+
+    fun listItemForSource(paragraphIndex: Int, sourceOffset: Int = 0): Int {
+        if (paragraphIndex < 0) return 0
+        if (state.paragraphs.isEmpty()) return 0
+        val paragraph = paragraphIndex.coerceIn(0, (state.paragraphs.size - 1).coerceAtLeast(0))
+        val lines = shapedLines.getOrNull(paragraph).orEmpty()
+        val targetLine = if (state.typography.codeFormat && lines.isNotEmpty()) {
+            lines.indices.minBy { lineIndex ->
+                val line = lines[lineIndex]
+                when {
+                    sourceOffset < line.originalStart -> line.originalStart - sourceOffset
+                    sourceOffset > line.originalEnd -> sourceOffset - line.originalEnd
+                    else -> 0
+                }
+            }
+        } else null
+        val bodyIndex = scrollEntries.indexOfFirst { entry ->
+            entry.paragraphIndex == paragraph && entry.codeLineIndex == targetLine
+        }.coerceAtLeast(0)
+        return bodyIndex + 1
+    }
+
+    LaunchedEffect(state.typography) {
+        if (previousScrollTypography != state.typography) {
+            val anchor = sourceReadingAnchor
+            scrollTextGeometry.clear()
+            if (anchor == null) {
+                previousScrollTypography = state.typography
+                return@LaunchedEffect
+            }
+            if (anchor.first < 0) {
+                listState.scrollToItem(0)
+                previousScrollTypography = state.typography
+                return@LaunchedEffect
+            }
+            listState.scrollToItem(listItemForSource(anchor.first, anchor.second))
+            repeat(3) { withFrameNanos { } }
+            val textGeometry = scrollTextGeometry.values.asSequence()
+                .filter { geometry ->
+                    geometry.coordinates.isAttached && geometry.block.paragraphIndex == anchor.first &&
+                        (geometry.block.codeIndent != null) == state.typography.codeFormat
+                }
+                .minByOrNull { geometry ->
+                    val start = geometry.block.startOffset
+                    val end = start + geometry.block.visibleLength
+                    when {
+                        anchor.second < start -> start - anchor.second
+                        anchor.second > end -> anchor.second - end
+                        else -> 0
+                    }
+                }
+            val listTop = listCoordinates?.takeIf { it.isAttached }?.positionInRoot()?.y
+            if (textGeometry != null && listTop != null) {
+                val prefixLength = textGeometry.block.codeHeading?.length?.plus(1) ?: 0
+                val localOffset = (anchor.second - textGeometry.block.startOffset + prefixLength)
+                    .coerceIn(0, textGeometry.layout.layoutInput.text.length)
+                val line = textGeometry.layout.getLineForOffset(localOffset)
+                val targetY = textGeometry.coordinates.positionInRoot().y + textGeometry.layout.getLineTop(line)
+                val viewportTop = listTop + with(density) {
+                    safeInsets.calculateTopPadding().toPx() + 28.dp.toPx() +
+                        if (state.typography.codeFormat) CodeShapeChromeInset.toPx() else 0f
+                }
+                listState.scrollBy(targetY - viewportTop)
+            }
+            previousScrollTypography = state.typography
+        }
+    }
+
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
+            .distinctUntilChanged()
+            .collect { updateSourceAnchorLatest() }
     }
 
     // Track scroll position after initial restoration settles so chapter transitions never overwrite the new chapter's offset.
@@ -2066,7 +2422,8 @@ private fun ReaderScrollView(
                     settled = true
                     if (initialItem > 0 && itemIndex == 0) return@collect
                 }
-                val paragraph = (itemIndex - 1).coerceIn(0, (state.paragraphs.size - 1).coerceAtLeast(0))
+                val paragraph = if (itemIndex == 0) 0 else latestScrollEntries.getOrNull(itemIndex - 1)?.paragraphIndex
+                    ?: (state.paragraphs.size - 1).coerceAtLeast(0)
                 val remaining = state.paragraphs.drop(paragraph).sumOf { it.length }
                 onPositionUpdate(paragraph, remaining)
             }
@@ -2084,18 +2441,18 @@ private fun ReaderScrollView(
     LaunchedEffect(state.jump?.id) {
         val jump = state.jump ?: return@LaunchedEffect
         if (jump.chapter != state.chapterIndex) return@LaunchedEffect
-        listState.scrollToItem((jump.paragraph + 1).coerceIn(0, state.paragraphs.size))
+        listState.scrollToItem(listItemForSource(jump.paragraph, jump.offset))
         onSearchMark(jump.takeIf { it.mark != null })
     }
 
     // Follow active narration automatically when not dragging.
-    LaunchedEffect(state.narration.paragraphIndex) {
+    LaunchedEffect(state.narration.paragraphIndex, state.narration.textOffset.takeIf { state.typography.codeFormat }, state.typography.codeFormat) {
         val paragraph = state.narration.paragraphIndex ?: return@LaunchedEffect
         if (listState.isScrollInProgress) return@LaunchedEffect
-        val targetItem = if (paragraph < 0) 0 else paragraph + 1
+        val targetItem = listItemForSource(paragraph, state.narration.textOffset.coerceAtLeast(0))
         val visible = listState.layoutInfo.visibleItemsInfo.any { it.index == targetItem }
         if (!visible) {
-            listState.animateScrollToItem(targetItem.coerceIn(0, state.paragraphs.size))
+            listState.animateScrollToItem(targetItem.coerceIn(0, scrollEntries.size))
         }
     }
 
@@ -2103,15 +2460,17 @@ private fun ReaderScrollView(
         state = listState,
         modifier = Modifier
             .fillMaxSize()
+            .onGloballyPositioned { listCoordinates = it; updateSourceAnchor() }
             .pointerInput(Unit) { detectTapGestures(onTap = { onToggleChrome() }) },
         contentPadding = PaddingValues(
             start = margin + safeInsets.calculateLeftPadding(LocalLayoutDirection.current),
             end = margin + safeInsets.calculateRightPadding(LocalLayoutDirection.current),
-            top = safeInsets.calculateTopPadding() + 28.dp,
+            top = safeInsets.calculateTopPadding() + 28.dp + if (state.typography.codeFormat) CodeShapeChromeInset else 0.dp,
             bottom = safeInsets.calculateBottomPadding() + 96.dp,
         ),
-        verticalArrangement = Arrangement.spacedBy(if (state.typography.paragraphIndent) 8.dp else 14.dp),
+        verticalArrangement = Arrangement.Top,
     ) {
+        val paragraphGap = if (state.typography.paragraphIndent) 8.dp else 14.dp
         item(key = "chapter-heading") {
             ChapterHeading(
                 title = currentView.title,
@@ -2119,15 +2478,26 @@ private fun ReaderScrollView(
                 label = currentView.label,
                 typography = state.typography,
                 highlighted = state.narration.paragraphIndex == -1,
+                codeLineCount = codeGutter,
+                theme = state.theme,
             )
+            Spacer(Modifier.height(paragraphGap))
         }
         if (state.paragraphs.isEmpty()) {
             item(key = "empty-chapter") {
                 Text("В этой главе пока нет доступного текста.", color = colors.muted)
+                Spacer(Modifier.height(paragraphGap))
             }
         } else {
-            itemsIndexed(state.paragraphs, key = { idx, _ -> "p-$idx" }) { index, paragraph ->
+            itemsIndexed(items = scrollEntries, key = { _, entry ->
+                val lineIndex = entry.codeLineIndex
+                if (lineIndex == null) "p-${entry.paragraphIndex}"
+                else "p-${entry.paragraphIndex}-code-${codeLines[entry.paragraphIndex][lineIndex].originalStart}"
+            }) { entryIndex, entry ->
+                val index = entry.paragraphIndex
+                val paragraph = state.paragraphs[index]
                 val style = state.styles[index]
+                val line = entry.codeLineIndex?.let { codeLines[index][it] }
                 val block = ReaderBlock(
                     paragraphIndex = index,
                     startOffset = 0,
@@ -2144,18 +2514,54 @@ private fun ReaderScrollView(
                         with(density) { 220.dp.roundToPx() }
                     },
                 )
-                ScrollParagraphBlock(
-                    block = block,
-                    view = currentView,
-                    state = state,
-                    colors = colors,
-                    searchMark = searchMark,
-                    onToggleChrome = onToggleChrome,
-                    onWordLongPress = { offset ->
-                        wordTargetAt(state.paragraphs, index, offset, state.language)?.let(onWordLongPress)
-                    },
-                    onPicture = onPicture,
-                )
+                if (line != null) {
+                    val lineIndex = requireNotNull(entry.codeLineIndex)
+                    ScrollParagraphBlock(
+                        block = block.copy(
+                            text = line.text,
+                            startOffset = line.originalStart,
+                            visibleLength = line.text.length,
+                            paragraphStart = lineIndex == 0,
+                            codeIndent = line.indentLevel,
+                            codeLineNumber = if (state.typography.codeLineNumbers) codeLineNumberStarts[index] + lineIndex else null,
+                            codeTokens = line.tokens,
+                            codeHeading = if (lineIndex == 0 && line.headingPrefix != null && !line.text.trimStart().startsWith("#")) {
+                                if (style?.kind == ParagraphKind.SUBHEADING) "##" else "#"
+                            } else null,
+                        ),
+                        view = currentView,
+                        state = state,
+                        colors = colors,
+                        codeGutterWidth = codeGutter,
+                        searchMark = searchMark,
+                        onToggleChrome = onToggleChrome,
+                        onTextGeometry = onScrollTextGeometry,
+                        onWordLongPress = { offset ->
+                            val prefixLength = if (lineIndex == 0 && line.headingPrefix != null && !line.text.trimStart().startsWith("#")) {
+                                if (style?.kind == ParagraphKind.SUBHEADING) 3 else 2
+                            } else 0
+                            val localOffset = (offset - prefixLength).coerceIn(0, line.text.length)
+                            wordTargetAt(state.paragraphs, index, line.originalStart + localOffset, state.language)?.let(onWordLongPress)
+                        },
+                        onPicture = onPicture,
+                    )
+                    val nextEntry = scrollEntries.getOrNull(entryIndex + 1)
+                    val nextSameParagraph = nextEntry?.paragraphIndex == index && nextEntry.codeLineIndex != null
+                    Spacer(Modifier.height(if (nextSameParagraph) 3.dp else paragraphGap))
+                } else {
+                    ScrollParagraphBlock(
+                        block = block,
+                        view = currentView,
+                        state = state,
+                        colors = colors,
+                        searchMark = searchMark,
+                        onToggleChrome = onToggleChrome,
+                        onTextGeometry = onScrollTextGeometry,
+                        onWordLongPress = { offset -> wordTargetAt(state.paragraphs, index, offset, state.language)?.let(onWordLongPress) },
+                        onPicture = onPicture,
+                    )
+                    Spacer(Modifier.height(paragraphGap))
+                }
             }
         }
         item(key = "chapter-footer") {
@@ -2234,8 +2640,10 @@ private fun ScrollParagraphBlock(
     view: ChapterView,
     state: ReaderUiState,
     colors: ReadingColors,
+    codeGutterWidth: Int = 0,
     searchMark: ReaderJump?,
     onToggleChrome: () -> Unit,
+    onTextGeometry: (ReaderBlock, LayoutCoordinates, TextLayoutResult) -> Unit = { _, _, _ -> },
     onWordLongPress: (Int) -> Unit,
     onPicture: (ParagraphStyle) -> Unit,
 ) {
@@ -2272,23 +2680,69 @@ private fun ScrollParagraphBlock(
     }
     val sceneBreak = block.text == SCENE_BREAK
     val marked = markedText(block, view, state, colors, live = true, searchMark = searchMark)
-    val textStyle = readerStyleFor(kind, state.typography, view.language, block.paragraphStart, centered = sceneBreak)
+    val textStyle = readerStyleFor(kind, state.typography, view.language, block.paragraphStart, centered = sceneBreak).let {
+        if (block.codeIndent != null) codeShapeTextStyle(state.typography) else it
+    }
     val color = when {
         sceneBreak || kind == ParagraphKind.CAPTION -> colors.muted
         kind == ParagraphKind.HEADING -> colors.accent
         else -> colors.text
     }
     var textLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    var textCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    fun notifyScrollTextGeometry() {
+        val coordinates = textCoordinates?.takeIf { it.isAttached } ?: return
+        val layout = textLayout ?: return
+        onTextGeometry(block, coordinates, layout)
+    }
     val gestureModifier = Modifier.pointerInput(block.paragraphIndex, block.text) {
         detectTapGestures(
             onTap = { onToggleChrome() },
             onLongPress = { pos ->
                 val offset = textLayout?.getOffsetForPosition(pos) ?: 0
-                onWordLongPress(offset.coerceIn(0, block.visibleLength))
+                onWordLongPress(offset)
             },
         )
     }
-    if (kind == ParagraphKind.NOTE) {
+    val codeMarked = if (block.codeIndent != null) buildAnnotatedString {
+        append(marked)
+        block.codeTokens.forEach { token ->
+            val from = (token.start - block.startOffset).coerceIn(0, length)
+            val to = (token.end - block.startOffset).coerceIn(from, length)
+            val color = codeShapeTokenColor(token.kind, state.theme, colors.muted)
+            if (to > from) addStyle(SpanStyle(color = color, fontStyle = if (token.kind == CodeTokenKind.PARENTHETICAL) FontStyle.Italic else null), from, to)
+        }
+    } else marked
+    val displayed = if (block.codeHeading != null) buildAnnotatedString {
+        append(block.codeHeading)
+        append(" ")
+        append(codeMarked)
+    } else codeMarked
+    if (block.codeIndent != null) {
+        val codeContent: @Composable (Modifier) -> Unit = { outer ->
+            CodeShapeRow(state.typography, codeGutterWidth + 2, block.codeLineNumber, block.codeIndent, colors) { inner ->
+                val activeModifier = if (isNarrationCodeLine(block, state)) Modifier.semantics { stateDescription = "Читается" } else Modifier
+                Text(
+                    displayed,
+                    modifier = inner.then(outer).then(gestureModifier).then(activeModifier)
+                        .onGloballyPositioned { textCoordinates = it; notifyScrollTextGeometry() },
+                    color = color,
+                    style = textStyle,
+                    onTextLayout = {
+                        textLayout = it
+                        notifyScrollTextGeometry()
+                    },
+                )
+            }
+        }
+        if (kind == ParagraphKind.NOTE) {
+            Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(colors.accent.copy(alpha = 0.055f)).border(1.dp, colors.line, RoundedCornerShape(10.dp))) {
+                codeContent(Modifier.padding(start = ReaderInsets.noteStart, end = ReaderInsets.noteEnd, top = ReaderInsets.noteVertical, bottom = ReaderInsets.noteVertical))
+            }
+        } else {
+            codeContent(Modifier.fillMaxWidth())
+        }
+    } else if (kind == ParagraphKind.NOTE) {
         Box(
             Modifier.fillMaxWidth()
                 .clip(RoundedCornerShape(10.dp))
@@ -2302,19 +2756,19 @@ private fun ScrollParagraphBlock(
                     end = ReaderInsets.noteEnd,
                     top = ReaderInsets.noteVertical,
                     bottom = ReaderInsets.noteVertical,
-                ),
+                ).onGloballyPositioned { textCoordinates = it; notifyScrollTextGeometry() },
                 color = color,
                 style = textStyle,
-                onTextLayout = { textLayout = it },
+                onTextLayout = { textLayout = it; notifyScrollTextGeometry() },
             )
         }
     } else {
         Text(
             marked,
-            modifier = gestureModifier.fillMaxWidth(),
+            modifier = gestureModifier.fillMaxWidth().onGloballyPositioned { textCoordinates = it; notifyScrollTextGeometry() },
             color = color,
             style = textStyle,
-            onTextLayout = { textLayout = it },
+            onTextLayout = { textLayout = it; notifyScrollTextGeometry() },
         )
     }
 }

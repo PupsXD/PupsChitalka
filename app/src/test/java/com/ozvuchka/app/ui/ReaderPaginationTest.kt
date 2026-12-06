@@ -67,4 +67,28 @@ class ReaderPaginationTest {
         assertEquals(30, blocks.size)
         assertTrue(blocks.all { it.heightPx > 0 && it.visibleLength == it.text.length })
     }
+
+    @Test
+    fun codeShapeSplitsOnNarrowPagesAndKeepsLateSourceOffsets() {
+        val source = ("Не спеши, потому что каждое важное слово должно остаться на своём месте, " +
+            "а продолжение длинного предложения переносится по естественным границам. ").repeat(18)
+        lateinit var pages: List<ReaderPage>
+        compose.setContent {
+            val measurer = rememberTextMeasurer()
+            val density = LocalDensity.current
+            pages = paginateChapter(
+                listOf(source), "Глава", "ГЛАВА 1 / 1",
+                ReaderTypography(codeFormat = true, codeLineNumbers = true), "ru",
+                300, 620, density, measurer,
+            )
+        }
+        compose.waitForIdle()
+        val blocks = pages.flatMap { it.blocks }
+        assertTrue("narrow code layout should split into multiple pages", pages.size > 1)
+        assertTrue("each content row should retain code metadata", blocks.all { it.codeIndent != null && it.codeLineNumber != null })
+        assertTrue("split lines must expose late source offsets", blocks.any { it.startOffset > source.length / 2 })
+        val covered = blocks.flatMap { block -> block.startOffset until (block.startOffset + block.visibleLength) }.toSet()
+        source.forEachIndexed { index, char -> if (!char.isWhitespace()) assertTrue("missing source offset $index", index in covered) }
+        assertEquals(blocks.mapNotNull { it.codeLineNumber }.distinct().size, blocks.mapNotNull { it.codeLineNumber }.size)
+    }
 }

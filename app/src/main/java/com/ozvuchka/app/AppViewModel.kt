@@ -309,6 +309,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             paragraphIndent = safeBool("paragraphIndent", true),
             margin = runCatching { ReaderMargin.valueOf(safeString("margin") ?: "NORMAL") }
                 .getOrDefault(ReaderMargin.NORMAL),
+            codeFormat = safeBool("codeFormat", false),
+            codeLineNumbers = safeBool("codeLineNumbers", true),
         )
         readerTheme = runCatching {
             ReaderTheme.valueOf(safeString("theme", "SEPIA") ?: "SEPIA")
@@ -342,6 +344,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             .putBoolean("justify", value.justify)
             .putBoolean("paragraphIndent", value.paragraphIndent)
             .putString("margin", value.margin.name)
+            .putBoolean("codeFormat", value.codeFormat)
+            .putBoolean("codeLineNumbers", value.codeLineNumbers)
             .apply()
     }
 

@@ -226,7 +226,8 @@ object BackupManager {
                         "supertonicSteps" -> require(value is Int && value in 1..64) { "Invalid $key" }
                         "useSerif", "justify", "paragraphIndent", "volumeKeysTurnPages",
                         "keepScreenOn", "highlightWords", "autoLoadWebChapters",
-                        "ruVoiceOfferDismissed", "preferFullVoice", "voiceRuChosen" ->
+                        "ruVoiceOfferDismissed", "preferFullVoice", "voiceRuChosen",
+                        "codeFormat", "codeLineNumbers" ->
                             require(value is Boolean) { "Invalid $key" }
                         "appTheme", "readingMode", "readerFont", "margin", "theme",
                         "voiceRu", "voiceEn", "dialogueModeRu", "dialogueModeEn",

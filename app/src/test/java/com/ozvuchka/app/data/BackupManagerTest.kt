@@ -40,7 +40,8 @@ class BackupManagerTest {
         library.updatePosition("test", 0, 0.75f, 500L)
         prefs("reader").edit().putString("theme", "сепия").putInt("font", 18)
             .putLong("timestamp", 9_007_199_254_740_993L).putFloat("speed", 1.25f)
-            .putFloat("zero", -0.0f).putBoolean("resume", true).putStringSet("voices", setOf("Анна", "Bob")).commit()
+            .putFloat("zero", -0.0f).putBoolean("resume", true).putStringSet("voices", setOf("Анна", "Bob"))
+            .putBoolean("codeFormat", true).putBoolean("codeLineNumbers", false).commit()
         prefs("pronunciations").edit().putString("global", """{"food":"one","lead":"two"}""").commit()
         prefs("characters").edit().putString("test", """{"alice":"f","bob":"m"}""").commit()
         val annotations = AnnotationStore(context)
@@ -65,7 +66,7 @@ class BackupManagerTest {
         assertEquals(1, JSONObject(files.getValue("manifest.json")).getInt("version"))
         val encoded = JSONObject(files.getValue("prefs/reader.json"))
         for ((key, tag) in mapOf("theme" to "S", "font" to "I", "timestamp" to "L", "speed" to "F",
-            "resume" to "B", "voices" to "SS")) assertEquals(tag, encoded.getJSONObject(key).getString("t"))
+            "resume" to "B", "voices" to "SS", "codeFormat" to "B", "codeLineNumbers" to "B")) assertEquals(tag, encoded.getJSONObject(key).getString("t"))
 
         val original = prefs("reader").all.toMap()
         library.delete("missing")
