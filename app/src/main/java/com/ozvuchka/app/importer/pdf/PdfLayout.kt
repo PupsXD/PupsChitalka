@@ -524,7 +524,7 @@ private class Block(val lines: MutableList<PdfLine>) {
     }
 }
 
-private val pdfCodeSignal = Regex("^\\s*(?:def\\s+\\w+\\s*\\(|class\\s+\\w+(?:\\s*[{(:]|\\s*$)|(?:fun|fn|func|val|var|const|let)\\s+\\w+\\s*[:=(]|return\\s+\\S|import\\s+[\\w.]+|SELECT\\s+.+\\s+FROM\\b|#include\\s+<)|(?:->|=>|::|(?<!:)//|;\\s*$|[{}])")
+private val pdfCodeSignal = Regex("^\\s*(?:def\\s+\\w+\\s*\\(|class\\s+\\w+(?:\\s*[\\{(:]|\\s*$)|(?:fun|fn|func|val|var|const|let)\\s+\\w+\\s*[:=(]|return\\s+\\S|import\\s+[\\w.]+|SELECT\\s+.+\\s+FROM\\b|#include\\s+<)|(?:->|=>|::|(?<!:)//|;\\s*$|[\\{\\}])")
 
 /** Recover PDF listing line breaks and visual indentation before the prose joiner flattens lines. */
 private fun codeLines(block: Block): List<String>? {

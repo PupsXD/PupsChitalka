@@ -16,7 +16,7 @@ data class CodeShapeLine(
 
 /** Formats prose as source-preserving logical lines. */
 object CodeShapeFormatter {
-    private val codeSignal = Regex("^\\s*(?:def\\s+\\w+\\s*\\(|class\\s+\\w+(?:\\s*[{(:]|\\s*$)|(?:fn|func|fun|val|var|const|let)\\s+\\w+\\s*[:=(]|return\\s+\\S|import\\s+[\\w.]+|SELECT\\s+.+\\s+FROM\\b|#include\\s+<)|(?:->|=>|::|(?<!:)//|;\\s*$|\\{\\s*$|^\\s*})")
+    private val codeSignal = Regex("^\\s*(?:def\\s+\\w+\\s*\\(|class\\s+\\w+(?:\\s*[\\{(:]|\\s*$)|(?:fn|func|fun|val|var|const|let)\\s+\\w+\\s*[:=(]|return\\s+\\S|import\\s+[\\w.]+|SELECT\\s+.+\\s+FROM\\b|#include\\s+<)|(?:->|=>|::|(?<!:)//|;\\s*$|\\{\\s*$|^\\s*\\})")
 
     /** Conservative fallback for multiline source copied from a PDF or older importer. */
     fun isLikelyCodeBlock(text: String): Boolean {
